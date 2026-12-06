@@ -44,11 +44,11 @@
 ## 三、核心计算公式摘要（详见 [ARCHITECTURE_SPEC.md](ARCHITECTURE_SPEC.md)）
 
 - **25 通道亚像素偏移与法向量解码**：
-  $$\Delta x = (c_4 - 0.5) \cdot 24.0,\quad \Delta y = (c_5 - 0.5) \cdot 24.0,\quad \theta = \frac{1}{2}\operatorname{atan2}(2c_7 - 1,\; 2c_6 - 1)$$
+  $$\Delta x = (c_4 - 0.5) \cdot 24.0,\quad \Delta y = (c_5 - 0.5) \cdot 24.0,\quad \theta = \frac{1}{2}\mathrm{atan2}(2c_7 - 1,\; 2c_6 - 1)$$
 - **法向色谷正交投影残差**（单侧抗锯齿台阶 $\approx 0$，真彩色细线保留完整色差）：
-  $$t^* = \operatorname{clip}\!\left(\frac{\langle \mathbf{w}\odot(\mathbf{c}-\mathbf{c}_+),\; \mathbf{w}\odot(\mathbf{c}_--\mathbf{c}_+) \rangle}{\max(\|\mathbf{w}\odot(\mathbf{c}_--\mathbf{c}_+)\|_2^2, 10^{-6})},\; 0,\; 1\right),\quad V_{\text{color}} = d_{\text{OKLab},w=2}\!\left(\mathbf{c},\; \mathbf{c}_+ + t^*(\mathbf{c}_--\mathbf{c}_+)\right)$$
+  $$t^* = \mathrm{clip}\!\left(\frac{\langle \mathbf{w}\odot(\mathbf{c}-\mathbf{c}_+),\; \mathbf{w}\odot(\mathbf{c}_--\mathbf{c}_+) \rangle}{\max(\|\mathbf{w}\odot(\mathbf{c}_--\mathbf{c}_+)\|_2^2, 10^{-6})},\; 0,\; 1\right),\quad V_{\text{color}} = d_{\text{OKLab},w=2}\!\left(\mathbf{c},\; \mathbf{c}_+ + t^*(\mathbf{c}_--\mathbf{c}_+)\right)$$
 - **线性光墨色射线解混**（剥离浅紫/暖肤背景对细黑线的色度渗透）：
-  $$\alpha_{\text{ray}} = \frac{\langle \mathbf{T}_{\text{lin}} - \mathbf{B}_{\text{lin}}, \mathbf{A}_{\text{lin}} - \mathbf{B}_{\text{lin}} \rangle}{\|\mathbf{A}_{\text{lin}} - \mathbf{B}_{\text{lin}}\|_2^2},\quad \hat{\mathbf{T}}_{\text{lin}} = \operatorname{clip}\!\left(\mathbf{B}_{\text{lin}} + \operatorname{clip}(\alpha_{\text{ray}}, 0, 1)(\mathbf{A}_{\text{lin}} - \mathbf{B}_{\text{lin}}),\; 0,\; 1\right)$$
+  $$\alpha_{\text{ray}} = \frac{\langle \mathbf{T}_{\text{lin}} - \mathbf{B}_{\text{lin}}, \mathbf{A}_{\text{lin}} - \mathbf{B}_{\text{lin}} \rangle}{\|\mathbf{A}_{\text{lin}} - \mathbf{B}_{\text{lin}}\|_2^2},\quad \hat{\mathbf{T}}_{\text{lin}} = \mathrm{clip}\!\left(\mathbf{B}_{\text{lin}} + \mathrm{clip}(\alpha_{\text{ray}}, 0, 1)(\mathbf{A}_{\text{lin}} - \mathbf{B}_{\text{lin}}),\; 0,\; 1\right)$$
 
 ---
 
