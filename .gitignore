@@ -1,32 +1,20 @@
-# Python & Virtual Environment
 __pycache__/
 *.py[cod]
-*$py.class
-*.egg-info/
+*.pyd
+*.dll
+*.so
+*.o
+*.obj
 .venv/
 venv/
-build/
-dist/
-release/
-
-# Secrets & Environment
-.env
-.env.*
-*.pem
-*.key
-id_rsa
-id_ed25519
-
-# Runtime User Data & Packaging / Scratch
 data/
-*.part
-*.log
-
-# Training-Only Code & Datasets (Inference ships pre-trained weights/*.onnx cleanly)
-tools/
-lumina_vec/feature_nets.py
-scripts/download_weights.py
-
-# Heavy External AI Model Caches (WD14 / HuggingFace SDXL & ControlNet)
-weights/hf_cache/
-weights/wd14/
+outputs/
+weights/*.onnx
+weights/*.onnx.data
+weights/*.pt
+weights/*.pth
+dist/
+build/
+*.egg-info/
+.DS_Store
+Thumbs.db

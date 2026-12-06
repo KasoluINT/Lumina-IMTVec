@@ -1,33 +1,24 @@
-MIT License
+Lumina-IMTVec v2.0.0 — Dual Open-Source & Non-Commercial Reference License
 
 Copyright (c) 2026 KasoluINT (Lumina-IMTVec)
 
-Upstream Attribution & Apache-2.0 Notice:
-This repository contains files originally from Lumina-Vec
-(Copyright 2026 MESFET5198, https://github.com/MESFET5198/Lumina-Vec),
-licensed under the Apache License, Version 2.0:
-  - webui.py, index.html, lumina_vec/color.py, lumina_vec/pipeline.py,
-    lumina_vec/presets.py, scripts/setup_windows.ps1, scripts/start_web.bat
-Those files remain subject to the Apache License, Version 2.0 (full text in
-LICENSE-APACHE-2.0) and the upstream attribution notices preserved in NOTICE.
-New original modules authored for Lumina-IMTVec are licensed under the MIT
-License below. See THIRD_PARTY_LICENSES.md for bundled model weights
-(including Real-ESRGAN BSD-3-Clause) and runtime dependencies.
+1. Source Code License (Apache License 2.0):
+   The original source code in this repository is licensed under the Apache
+   License, Version 2.0 (SPDX: Apache-2.0). You may obtain a copy of the full
+   license text in `LICENSE-APACHE-2.0`. Upstream attribution notices are
+   preserved in `NOTICE`.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+2. Non-Commercial Reference Restriction for Models, Datasets & Showcase Assets
+   (禁止商用参考声明):
+   Notwithstanding any permissive grant for general utility code, ALL
+   self-trained neural network weights (`boundary_contour_v4.onnx`,
+   `heatmap_refiner_stage2.onnx`, `feature_part.onnx`, `surface_style.onnx`,
+   `element_grad.onnx`), synthetic analytic training corpora, benchmark
+   pipelines, and visual showcase outputs distributed under Lumina-IMTVec v2.0.0
+   are strictly licensed for **Non-Commercial Personal, Academic, and Community
+   Research / Reference ONLY** (CC BY-NC-SA 4.0 / Non-Commercial Reference).
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+   Commercial use, commercial SaaS/API hosting, paid product integration,
+   commercial redistribution, or using these weights/outputs as commercial
+   training references is STRICTLY PROHIBITED without prior written commercial
+   authorization from KasoluINT. See `COMMERCIAL-LICENSE.md` for full terms.

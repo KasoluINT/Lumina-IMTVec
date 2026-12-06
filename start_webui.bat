@@ -3,43 +3,37 @@ chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
 
-echo ============================================================
-echo   Lumina-IMTVec v1.1.0 - Pure ONNX Vectorization Engine
-echo ============================================================
+echo ====================================================================
+echo   Lumina-IMTVec v2.0.0 - 25ch Neural Field & Planar Half-Edge Engine
+echo ====================================================================
 
 set "PY="
-call :try_py "%~dp0.venv\Scripts\python.exe"
-if defined PY goto :ready
-call :try_py "D:\Lumina-Vec-0.9.2\.venv\Scripts\python.exe"
-if defined PY goto :ready
-call :try_py "python"
-if defined PY goto :ready
+if exist "%~dp0.venv\Scripts\python.exe" (
+    set "PY=%~dp0.venv\Scripts\python.exe"
+) else (
+    where python >nul 2>nul && set "PY=python"
+)
 
-echo [First Run] No ready Python ONNX environment found. Running setup...
-powershell -ExecutionPolicy Bypass -File "%~dp0scripts\setup_windows.ps1"
-if errorlevel 1 (
-    echo [Error] Setup failed. Please make sure Python 3.11+ is installed and in PATH.
+if "%PY%"=="" (
+    echo [ERROR] Python 3.12+ not found. Please install Python 3.12+ and retry.
     pause
     exit /b 1
 )
-set "PY=%~dp0.venv\Scripts\python.exe"
 
-:ready
-set "LVEC_DATA=%CD%\data"
+if not exist "%~dp0weights\boundary_contour_v4.onnx" (
+    echo [WARN] weights\boundary_contour_v4.onnx not found.
+    echo        Download the v2.0.0 Release package or place the 5 ONNX models in weights\.
+)
+
+set "LUMINA_WEIGHTS_DIR=%CD%\weights"
+set "LBVEC_DATA=%CD%\data"
 set "PYTHONIOENCODING=utf-8"
-if not exist "%LVEC_DATA%" mkdir "%LVEC_DATA%"
+if not exist "%LBVEC_DATA%" mkdir "%LBVEC_DATA%"
 
-echo Python : %PY%
-echo Data   : %LVEC_DATA%
-echo Starting WebUI at http://127.0.0.1:8091 ...
-start "" "http://127.0.0.1:8091"
-"%PY%" webui.py --port 8091 %*
+echo Python  : %PY%
+echo Weights : %LUMINA_WEIGHTS_DIR%
+echo Opening Web Studio at http://127.0.0.1:8092 ...
+start "" "http://127.0.0.1:8092"
+"%PY%" -B webui.py --host 127.0.0.1 --port 8092 %*
 if errorlevel 1 pause
 exit /b %errorlevel%
-
-:try_py
-set "CAND=%~1"
-if not "%CAND%"=="python" if not exist "%CAND%" exit /b 0
-"%CAND%" -c "import flask, onnxruntime, cv2, skimage, shapely" >nul 2>&1
-if not errorlevel 1 set "PY=%CAND%"
-exit /b 0
