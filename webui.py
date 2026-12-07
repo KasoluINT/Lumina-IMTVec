@@ -45,7 +45,7 @@ OUT_DIR.mkdir(parents=True, exist_ok=True)
 NS_SVG = "http://www.w3.org/2000/svg"
 ET.register_namespace("", NS_SVG)
 
-VERSION = "4.5.2"
+VERSION = "4.5.3"
 THUMB_PX = 220
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 VOLATILE_KEYS = ("progress", "stage")

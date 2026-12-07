@@ -105,6 +105,7 @@ def _ensure_dll() -> ctypes.CDLL:
                         try:
                             cmd = [
                                 sys.executable, "-m", "ziglang", "c++",
+                                "-target", "x86_64-windows-gnu", "-mcpu=x86_64",
                                 "-shared", "-O3", "-std=c++17",
                                 str(cpp_tracer), str(cpp_planar), str(cpp_fast),
                                 "-o", str(tmp_dll),
