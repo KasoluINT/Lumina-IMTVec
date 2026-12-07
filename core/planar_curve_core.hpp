@@ -1,6 +1,7 @@
 // C++17 C0/G1 Breakpoint Detection, Sub-Pixel Crest Projection & Span Compiler (`core/planar_curve_core.hpp`)
 #pragma once
 
+#include <cstdlib>
 #include "planar_bspline_fit.hpp"
 
 namespace lbvec {
@@ -614,7 +615,7 @@ inline bool compile_ring_smooth_g1_cpp(
     out_snapped = snapped;
 
     // Corner-independent parallel hairpin foldback collapse on uniform 0.5px contour (handles rounded 180-deg zigzags <= 10px)
-    if (is_ink_layer && perim >= 24.0 && n_u >= 48) {
+    if (perim >= 24.0 && n_u >= 48) {
         for (int pass = 0; pass < 2; ++pass) {
             for (int i = 0; i < n_u; i += 2) {
                 if (locked[i]) continue;
@@ -753,6 +754,203 @@ inline bool compile_ring_smooth_g1_cpp(
     return true;
 }
 
+// Pure trajectory-direction double-corner & <=10px parallel-offset oscillation smoother (open chain).
+// Rules:
+//   - Single corner is NEVER touched.
+//   - >= 2 geometric bends (turn >= 26 deg, independent of CNN flags) with middle span <= 10.0 px -> unlock & Hermite-smooth.
+//   - >= 2 bends with middle span <= 28.0 px where before/after smooth tangents align (dot >= 0.45) and
+//     parallel perpendicular offset <= 10.0 px -> unlock & Hermite-smooth.
+inline void smooth_trajectory_oscillations_open_cpp(
+    std::vector<Vec2>& pts,
+    std::vector<uint8_t>& locked,
+    std::vector<int>& corners,
+    std::vector<int>& g1_pts,
+    double step_px = 0.50
+) {
+    double osc_span = 10.0;
+    if (const char* env_osc = std::getenv("LBVEC_OSC_SPAN_PX")) {
+        char* endp = nullptr;
+        double v = std::strtod(env_osc, &endp);
+        if (endp != env_osc && std::isfinite(v)) osc_span = std::clamp(v, 0.0, 30.0);
+    }
+    if (osc_span <= 0.05) return;
+    double osc_burst_cap = std::max(osc_span * 2.4, osc_span + 4.0);
+    double osc_par_cap = std::max(osc_span * 2.8, osc_span + 6.0);
+
+    int n = int(pts.size());
+    if (n < 16) return;
+    double arc = double(n - 1) * step_px;
+    if (arc < 12.0) return;
+
+    // 1. Detect geometric bend peaks purely from polyline trajectory direction (arm ~ 2.5 px = 5 samples)
+    int arm = 5;
+    std::vector<double> turn_deg(n, 0.0);
+    std::vector<double> turn_sign(n, 0.0);
+    for (int i = arm; i < n - arm; ++i) {
+        Vec2 va = unit_vec(pts[i] - pts[i - arm]);
+        Vec2 vb = unit_vec(pts[i + arm] - pts[i]);
+        double cs = std::clamp(dot(va, vb), -1.0, 1.0);
+        turn_deg[i] = std::acos(cs) * (180.0 / 3.14159265358979323846);
+        double cr = va.x * vb.y - va.y * vb.x;
+        turn_sign[i] = (cr > 1e-6) ? 1.0 : ((cr < -1e-6) ? -1.0 : 0.0);
+    }
+
+    // Collect local peak bends (>= 26 deg) + existing corners/g1_pts
+    std::vector<int> bends;
+    for (int i = arm; i < n - arm; ++i) {
+        if (turn_deg[i] < 26.0) continue;
+        bool is_pk = true;
+        for (int d = -3; d <= 3; ++d) {
+            if (d != 0 && i + d >= arm && i + d < n - arm && turn_deg[i + d] > turn_deg[i]) {
+                is_pk = false;
+                break;
+            }
+        }
+        if (is_pk) bends.push_back(i);
+    }
+    for (int c : corners) if (c >= arm && c < n - arm) bends.push_back(c);
+    for (int g : g1_pts) if (g >= arm && g < n - arm) bends.push_back(g);
+    std::sort(bends.begin(), bends.end());
+    // Deduplicate bends within 2 samples (1.0 px)
+    std::vector<int> ubends;
+    for (int b : bends) {
+        if (ubends.empty() || b - ubends.back() > 2) ubends.push_back(b);
+    }
+    int m = int(ubends.size());
+    if (m < 2) return;  // Single corner -> untouched!
+
+    // Helper: cubic Hermite interpolation replacing pts[s_idx .. e_idx] using smooth entry/exit tangents
+    auto hermite_smooth_span = [&](int s_idx, int e_idx, Vec2 t0, Vec2 t1) {
+        s_idx = std::max(1, s_idx);
+        e_idx = std::min(n - 2, e_idx);
+        if (e_idx <= s_idx + 1) return;
+        Vec2 p0 = pts[s_idx], p1 = pts[e_idx];
+        double chord = norm(p1 - p0);
+        double h_len = std::max(0.5, chord * 0.35);
+        Vec2 m0 = h_len * t0;
+        Vec2 m1 = h_len * t1;
+        int span = e_idx - s_idx;
+        for (int k = 1; k < span; ++k) {
+            double u = double(k) / double(span);
+            double u2 = u * u, u3 = u2 * u;
+            double h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+            double h10 = u3 - 2.0 * u2 + u;
+            double h01 = -2.0 * u3 + 3.0 * u2;
+            double h11 = u3 - u2;
+            pts[s_idx + k] = {
+                h00 * p0.x + h10 * m0.x + h01 * p1.x + h11 * m1.x,
+                h00 * p0.y + h10 * m0.y + h01 * p1.y + h11 * m1.y
+            };
+            locked[s_idx + k] = 0;
+        }
+    };
+
+    std::vector<uint8_t> drop_idx(n, 0);
+    int k = 0;
+    while (k + 1 < m) {
+        int ia = ubends[k];
+        int ib = ubends[k + 1];
+        double span_px = double(ib - ia) * step_px;
+
+        // Check if consecutive bends form a <=10px oscillation burst (require alternating-sign zigzag
+        // so monotonic tightly-curved convex arcs like small heart lobes are NEVER chord-cut!)
+        int end_k = k + 1;
+        bool has_flip = (turn_sign[ia] * turn_sign[ib] < 0.0);
+        if (span_px <= osc_span) {
+            while (end_k + 1 < m && double(ubends[end_k + 1] - ubends[end_k]) * step_px <= osc_span
+                   && double(ubends[end_k + 1] - ia) * step_px <= osc_burst_cap) {
+                if (turn_sign[ubends[end_k]] * turn_sign[ubends[end_k + 1]] < 0.0) has_flip = true;
+                end_k++;
+            }
+            ib = ubends[end_k];
+            double burst_px = double(ib - ia) * step_px;
+            // Strictly require alternating-sign zigzag AND forward alignment (`dot(v_in, v_out) >= 0.35`)
+            // so two same-sign corners on a small block (e.g. rounded rectangle / U-turn) are NEVER chord-cut!
+            if (has_flip) {
+                int s_idx = std::max(1, ia - 4);
+                int e_idx = std::min(n - 2, ib + 4);
+                int ka = std::min(10, s_idx);
+                int kb = std::min(10, (n - 1) - e_idx);
+                Vec2 v_in = unit_vec(pts[s_idx] - pts[std::max(0, s_idx - std::max(2, ka))]);
+                Vec2 v_out = unit_vec(pts[std::min(n - 1, e_idx + std::max(2, kb))] - pts[e_idx]);
+                Vec2 ch_dir = unit_vec(pts[e_idx] - pts[s_idx]);
+                double max_p = 0.0;
+                for (int idx = s_idx; idx <= e_idx; ++idx) {
+                    Vec2 d = pts[idx] - pts[s_idx];
+                    double pd = std::abs(d.x * (-ch_dir.y) + d.y * ch_dir.x);
+                    if (pd > max_p) max_p = pd;
+                }
+                if (dot(v_in, v_out) >= 0.35 && max_p <= 2.2) {
+                    for (int idx = s_idx; idx <= e_idx; ++idx) drop_idx[idx] = 1;
+                    hermite_smooth_span(s_idx, e_idx, v_in, v_out);
+                    k = end_k + 1;
+                    continue;
+                }
+            }
+            if (burst_px <= osc_span) {
+                // Close double-bend with deep bulge (> 2.2px) or same-sign U-turn: NEVER chord-cut;
+                // follow the original path with non-inflating Taubin fairing into a smooth circular-arc corner.
+                int s_idx = std::max(1, ia - 3);
+                int e_idx = std::min(n - 2, ib + 3);
+                if (e_idx - s_idx >= 4) {
+                    for (int idx = ia; idx <= ib; ++idx) drop_idx[idx] = 1;
+                    std::vector<Vec2> tmp(e_idx - s_idx + 1);
+                    for (int it = 0; it < 3; ++it) {
+                        for (double w_t : {0.30, -0.30}) {
+                            for (int idx = s_idx; idx <= e_idx; ++idx) tmp[idx - s_idx] = pts[idx];
+                            for (int idx = s_idx + 1; idx < e_idx; ++idx) {
+                                if (locked[idx] && !drop_idx[idx]) continue;
+                                Vec2 avg = (tmp[idx - 1 - s_idx] + tmp[idx + 1 - s_idx]) * 0.5;
+                                pts[idx] = tmp[idx - s_idx] + (avg - tmp[idx - s_idx]) * w_t;
+                            }
+                        }
+                    }
+                    k = end_k + 1;
+                    continue;
+                }
+            }
+        }
+
+        // Check parallel-offset rule for double-corner span with alternating turns & smooth before/after trajectory
+        if (span_px <= osc_par_cap && (turn_sign[ia] * turn_sign[ib] < 0.0)) {
+            int s_idx = std::max(1, ia - 3);
+            int e_idx = std::min(n - 2, ib + 3);
+            double lead_in_px = double(s_idx) * step_px;
+            double lead_out_px = double((n - 1) - e_idx) * step_px;
+            if (lead_in_px >= 3.0 && lead_out_px >= 3.0) {
+                int ka = std::min(12, std::max(4, s_idx));
+                int kb = std::min(12, std::max(4, (n - 1) - e_idx));
+                Vec2 v_in = unit_vec(pts[s_idx] - pts[s_idx - ka]);
+                Vec2 v_out = unit_vec(pts[e_idx + kb] - pts[e_idx]);
+                if (dot(v_in, v_out) >= 0.45) {
+                    // Check max perpendicular offset of middle span relative to smooth lead-in/lead-out direction
+                    Vec2 v_avg = unit_vec(v_in + v_out);
+                    Vec2 p_ref = pts[s_idx];
+                    double max_perp = 0.0;
+                    for (int idx = ia; idx <= ib; ++idx) {
+                        Vec2 d = pts[idx] - p_ref;
+                        double pd = std::abs(d.x * (-v_avg.y) + d.y * v_avg.x);
+                        if (pd > max_perp) max_perp = pd;
+                    }
+                    if (max_perp <= 2.2) {
+                        for (int idx = s_idx; idx <= e_idx; ++idx) drop_idx[idx] = 1;
+                        hermite_smooth_span(s_idx, e_idx, v_in, v_out);
+                        k += 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        k += 1;
+    }
+
+    corners.erase(std::remove_if(corners.begin(), corners.end(), [&](int c) { return drop_idx[c] != 0; }), corners.end());
+    g1_pts.erase(std::remove_if(g1_pts.begin(), g1_pts.end(), [&](int g) { return drop_idx[g] != 0; }), g1_pts.end());
+    for (int i = 1; i < n - 1; ++i) {
+        if (drop_idx[i]) locked[i] = 0;
+    }
+}
+
 inline void fit_shared_open_chain_cpp(
     const std::vector<Vec2>& pts_1x,
     const float* v4_corner,
@@ -825,6 +1023,7 @@ inline void fit_shared_open_chain_cpp(
         uni, locked, v4, w_1x, h_1x, false, false, true, touches_bg, rf_luma, lf_luma
     );
     out_snapped = snapped;
+    smooth_trajectory_oscillations_open_cpp(uni_proj, locked, corners, g1_pts, arc / double(std::max(n_u - 1, 1)));
     auto faired = taubin_fair_open_cpp(uni_proj, locked, 4);
     faired.front() = p_start; faired.back() = p_end;
 

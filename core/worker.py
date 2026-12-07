@@ -38,6 +38,9 @@ def main() -> None:
     ap.add_argument("--target-colors", type=int, default=128)
     ap.add_argument("--grad-scope", default="large", choices=("medium", "large", "aggressive"))
     ap.add_argument("--grad-max-line", type=int, default=36)
+    ap.add_argument("--ink-min", type=float, default=1.4)
+    ap.add_argument("--ink-max", type=float, default=3.3)
+    ap.add_argument("--osc-span", type=float, default=10.0)
     ap.add_argument("--weights", default=None)
     args = ap.parse_args()
 
@@ -50,6 +53,9 @@ def main() -> None:
     enable_islands = bool(args.islands) and (not ink_only)
     include_bg = (not bool(args.transparent)) and (not ink_only)
     force_fb = bool(args.force_fallback)
+    ink_min = max(0.4, min(6.0, float(args.ink_min)))
+    ink_max = max(ink_min, min(10.0, float(args.ink_max)))
+    osc_span = max(0.0, min(30.0, float(args.osc_span)))
 
     res = vectorize_image_layered(
         Path(args.image),
@@ -66,6 +72,8 @@ def main() -> None:
         target_colors=max(48, min(256, int(args.target_colors))),
         grad_envelope_scope=str(args.grad_scope),
         grad_max_line_len=max(0, int(args.grad_max_line)),
+        ink_width_range=(ink_min, ink_max),
+        osc_span_px=osc_span,
     )
 
     out_svg = Path(args.out)
@@ -152,6 +160,9 @@ def main() -> None:
             "target_colors": max(48, min(256, int(args.target_colors))),
             "grad_scope": str(args.grad_scope),
             "grad_max_line": max(0, int(args.grad_max_line)),
+            "ink_min": round(ink_min, 2),
+            "ink_max": round(ink_max, 2),
+            "osc_span": round(osc_span, 2),
         },
         "png": png_ok,
         "heatmap": bool(args.heatmap and Path(args.heatmap).is_file()),

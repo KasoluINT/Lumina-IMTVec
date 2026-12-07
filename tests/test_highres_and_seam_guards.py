@@ -192,6 +192,45 @@ class TestHighResAndSeamGuards(unittest.TestCase):
         self.assertGreaterEqual(hair_ink_subpaths, 4)
         self.assertLessEqual(hair_ink_subpaths, 8)
 
+    def test_similarity_first_quantization_merges_large_gradients_before_small_accents(self) -> None:
+        """Large-area subtle gradient bands (huge pixel count, tiny dE) must consolidate FIRST
+        so small-area vivid distinct accents are preserved within `color_cap`."""
+        from core.cavity_color import srgb_to_oklab
+        from core.layered import oklab_dist_w
+        from core.layered.color_partition import _quantize_palette_similarity_first
+
+        # 20 huge-area subtle sky-blue gradient steps (25,000 px each, tiny step dE ~ 0.012)
+        grad_rgbs = np.array(
+            [[int(round(130 + i * 2.5)), int(round(180 + i * 2.0)), int(round(230 + i * 1.0))] for i in range(20)],
+            dtype=np.uint8,
+        )
+        grad_labs = srgb_to_oklab(grad_rgbs[:, None, :])[:, 0, :]
+        grad_w = np.full(20, 25000.0, dtype=np.float64)
+
+        # 12 small-area vivid distinct accents (80 px each, high mutual dE)
+        acc_rgbs = np.array([
+            [230, 35, 45], [245, 165, 20], [40, 195, 75], [175, 45, 220],
+            [240, 85, 175], [20, 175, 195], [140, 65, 25], [250, 235, 55],
+            [30, 55, 185], [185, 225, 45], [235, 110, 40], [115, 20, 75],
+        ], dtype=np.uint8)
+        acc_labs = srgb_to_oklab(acc_rgbs[:, None, :])[:, 0, :]
+        acc_w = np.full(12, 80.0, dtype=np.float64)
+
+        all_labs = np.vstack([grad_labs, acc_labs])
+        all_w = np.concatenate([grad_w, acc_w])
+
+        inv_k, pal_labs = _quantize_palette_similarity_first(all_labs, all_w, color_cap=16, cw=3.2, tol_sim=0.022, area_gamma=0.20)
+        self.assertLessEqual(len(pal_labs), 16)
+        # All 12 small vivid accents must survive accurately (dE <= 0.06) instead of being starved by the huge gradient!
+        for idx in range(12):
+            orig = acc_labs[idx]
+            assigned = pal_labs[inv_k[20 + idx]]
+            de = float(oklab_dist_w(orig, assigned, chroma_weight=2.0))
+            self.assertLessEqual(de, 0.06, f"Small vivid accent #{idx} lost/distorted (dE={de:.4f})!")
+        # And the 20 huge-area gradient bands should have consolidated into <= 4 palette entries
+        grad_unique = len(set(inv_k[:20].tolist()))
+        self.assertLessEqual(grad_unique, 4, f"Huge gradient wasted {grad_unique} slots instead of merging first!")
+
 
 if __name__ == "__main__":
     unittest.main()

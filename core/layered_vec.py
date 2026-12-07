@@ -57,8 +57,57 @@ def vectorize_image_layered(
     target_colors: int = 128,
     grad_envelope_scope: str = "large",
     grad_max_line_len: int = 36,
+    ink_width_range: tuple[float, float] | None = (1.4, 3.3),
+    osc_span_px: float = 10.0,
 ) -> LayeredVectorResult:
-    """End-to-end Plan B Layered Vectorizer using single 25-ch `BoundaryContourNetV4` ONNX."""
+    """End-to-end Plan B Layered Vectorizer using single 26-ch `BoundaryContourNetV4` ONNX."""
+    prev_osc_env = os.environ.get("LBVEC_OSC_SPAN_PX")
+    os.environ["LBVEC_OSC_SPAN_PX"] = f"{max(0.0, min(30.0, float(osc_span_px))):.2f}"
+    try:
+        return _vectorize_image_layered_impl(
+            image_or_path,
+            weights_path=weights_path,
+            bezier_tol=bezier_tol,
+            enable_gradients=enable_gradients,
+            enable_islands=enable_islands,
+            include_background=include_background,
+            ink_only=ink_only,
+            preprocess=preprocess,
+            heatmap_out=heatmap_out,
+            progress_cb=progress_cb,
+            force_21ch_fallback=force_21ch_fallback,
+            enable_stage2_refiner=enable_stage2_refiner,
+            target_colors=target_colors,
+            grad_envelope_scope=grad_envelope_scope,
+            grad_max_line_len=grad_max_line_len,
+            ink_width_range=ink_width_range,
+        )
+    finally:
+        if prev_osc_env is None:
+            os.environ.pop("LBVEC_OSC_SPAN_PX", None)
+        else:
+            os.environ["LBVEC_OSC_SPAN_PX"] = prev_osc_env
+
+
+def _vectorize_image_layered_impl(
+    image_or_path: Path | str | np.ndarray | Image.Image,
+    *,
+    weights_path: Path | None = None,
+    bezier_tol: float = 0.34,
+    enable_gradients: bool = True,
+    enable_islands: bool = True,
+    include_background: bool = True,
+    ink_only: bool = False,
+    preprocess: str = "auto",
+    heatmap_out: Path | str | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
+    force_21ch_fallback: bool = False,
+    enable_stage2_refiner: bool = True,
+    target_colors: int = 128,
+    grad_envelope_scope: str = "large",
+    grad_max_line_len: int = 36,
+    ink_width_range: tuple[float, float] | None = (1.4, 3.3),
+) -> LayeredVectorResult:
     def _prog(frac: float, stage: str) -> None:
         if progress_cb is not None:
             progress_cb(frac, stage)
@@ -175,6 +224,7 @@ def vectorize_image_layered(
         force_21ch_fallback=force_21ch_fallback,
         target_colors=target_colors,
         grad_mask_2x=grad_mask_2x,
+        ink_width_range=ink_width_range,
         prog_cb=_prog,
     )
 

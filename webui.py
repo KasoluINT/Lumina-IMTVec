@@ -45,7 +45,7 @@ OUT_DIR.mkdir(parents=True, exist_ok=True)
 NS_SVG = "http://www.w3.org/2000/svg"
 ET.register_namespace("", NS_SVG)
 
-VERSION = "4.4.0"
+VERSION = "4.5.0"
 THUMB_PX = 220
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 VOLATILE_KEYS = ("progress", "stage")
@@ -240,6 +240,9 @@ def _run_conversion_job(jid: str, req_cfg: dict) -> None:
             "--target-colors", str(req_cfg.get("target_colors", 128)),
             "--grad-scope", str(req_cfg.get("grad_scope", "large")),
             "--grad-max-line", str(req_cfg.get("grad_max_line", 36)),
+            "--ink-min", str(req_cfg.get("ink_min", 1.4)),
+            "--ink-max", str(req_cfg.get("ink_max", 3.3)),
+            "--osc-span", str(req_cfg.get("osc_span", 10.0)),
         ]
         if V4_ONNX.is_file():
             cmd += ["--weights", str(V4_ONNX)]
@@ -675,6 +678,24 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 grad_max_line = 36
             grad_max_line = max(0, min(300, grad_max_line))
 
+            try:
+                ink_min = float(fields.get("ink_min", "1.4"))
+            except ValueError:
+                ink_min = 1.4
+            ink_min = round(max(0.4, min(6.0, ink_min)), 2)
+
+            try:
+                ink_max = float(fields.get("ink_max", "3.3"))
+            except ValueError:
+                ink_max = 3.3
+            ink_max = round(max(ink_min, min(10.0, ink_max)), 2)
+
+            try:
+                osc_span = float(fields.get("osc_span", "10.0"))
+            except ValueError:
+                osc_span = 10.0
+            osc_span = round(max(0.0, min(30.0, osc_span)), 2)
+
             req_cfg = {
                 "mode": mode,
                 "tol": round(tol, 2),
@@ -687,6 +708,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 "target_colors": target_colors,
                 "grad_scope": grad_scope,
                 "grad_max_line": grad_max_line,
+                "ink_min": ink_min,
+                "ink_max": ink_max,
+                "osc_span": osc_span,
             }
             jid = uuid.uuid4().hex
             (UP_DIR / f"{jid}.source").write_bytes(raw_bytes)

@@ -28,7 +28,7 @@ from scipy.spatial import cKDTree
 
 from .boundary_net import BOUNDARY_OFFSET_SPAN_PX, THICKNESS_MAX_PX
 
-V4_OUT_CH = 25
+V4_OUT_CH = 26
 V4_NUM_ORIENT_BINS = 8
 V4_CURVATURE_R0_PX = 8.0
 INK_HALF_W_MAX_PX = 12.0
@@ -52,6 +52,7 @@ CH_INK_COV = 21
 CH_INK_EDGE = 22
 CH_INK_CENTER = 23
 CH_INK_HALF_W = 24
+CH_HIGHLIGHT = 25
 
 # Bin center angles: k * pi / 8 for k = 0..7
 ORIENT_BIN_STEP = math.pi / float(V4_NUM_ORIENT_BINS)
@@ -80,6 +81,7 @@ class DecodedV4Field:
     ink_edge: np.ndarray     # (H, W) [0, 1]
     ink_center: np.ndarray   # (H, W) [0, 1]
     ink_half_w: np.ndarray   # (H, W) [0, 12] px
+    highlight: np.ndarray | None = None  # (H, W) [0, 1] specular highlight / bright shine coverage
 
 
 def encode_curvature_vec(kx: np.ndarray, ky: np.ndarray, r0: float = V4_CURVATURE_R0_PX) -> tuple[np.ndarray, np.ndarray]:
@@ -152,6 +154,12 @@ def decode_v4_tensor(pred: np.ndarray) -> DecodedV4Field:
         ink_center = z
         ink_half_w = np.clip(0.5 * thickness, 0.0, INK_HALF_W_MAX_PX).astype(np.float32)
 
+    highlight = (
+        np.clip(pred[CH_HIGHLIGHT], 0.0, 1.0).astype(np.float32)
+        if pred.shape[0] >= 26
+        else np.zeros_like(boundary)
+    )
+
     return DecodedV4Field(
         boundary=boundary,
         fg_cov=fg_cov,
@@ -172,6 +180,7 @@ def decode_v4_tensor(pred: np.ndarray) -> DecodedV4Field:
         ink_edge=ink_edge,
         ink_center=ink_center,
         ink_half_w=ink_half_w,
+        highlight=highlight,
     )
 
 
@@ -241,8 +250,9 @@ def build_v4_target_from_samples(
     medial_pts: np.ndarray | None = None,
     medial_hw: np.ndarray | None = None,
     has_ink_sup: bool = False,
+    highlight_cov: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Rasterize exact 25-channel `(25, H, W)` float32 target from sampled boundary curves, nodes & ink geometry.
+    """Rasterize exact 26-channel `(26, H, W)` float32 target from sampled boundary curves, nodes, ink & highlights.
 
     Each item in `ring_samples` is a dict with:
       - `pts`: `(N, 2)` float64 boundary coordinates `(x, y)`
@@ -256,6 +266,8 @@ def build_v4_target_from_samples(
     target[CH_FG_COV] = np.clip(fg_cov, 0.0, 1.0).astype(np.float32)
     if ink_cov is not None:
         target[CH_INK_COV] = np.clip(ink_cov, 0.0, 1.0).astype(np.float32)
+    if highlight_cov is not None:
+        target[CH_HIGHLIGHT] = np.clip(highlight_cov, 0.0, 1.0).astype(np.float32)
 
     fg_bin = target[CH_FG_COV] >= 0.48
     if np.any(fg_bin):
@@ -485,6 +497,7 @@ __all__ = [
     "CH_INK_EDGE",
     "CH_INK_CENTER",
     "CH_INK_HALF_W",
+    "CH_HIGHLIGHT",
     "DecodedV4Field",
     "encode_curvature_vec",
     "decode_curvature_vec",

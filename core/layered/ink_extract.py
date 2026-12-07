@@ -486,6 +486,261 @@ def _partition_ink_ribbons_by_color_2x(
     return comp_clean, ink_rgbs, aa_anchor_cids
 
 
+def _sample_f32(img: np.ndarray, y: np.ndarray, x: np.ndarray) -> np.ndarray:
+    return cv2.remap(img, x.astype(np.float32), y.astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
+def _heal_1d_skeleton_gaps_2x(
+    skel: np.ndarray,
+    ctr_2x: np.ndarray,
+    bnd_2x: np.ndarray,
+    forbid_mask: np.ndarray,
+    *,
+    max_ee_gap: int = 22,
+    max_et_gap: int = 14,
+) -> tuple[np.ndarray, int]:
+    """Heal broken 1D skeleton gaps (endpoint-to-endpoint smooth Hermite & endpoint-to-trunk T-close)
+    BEFORE width expansion, strictly forbidding bridges across `forbid_mask` (e.g. highlights)."""
+    h2, w2 = skel.shape
+    out = skel.copy()
+    if not np.any(out):
+        return out, 0
+
+    sk_u8 = out.astype(np.uint8)
+    deg = cv2.filter2D(sk_u8, -1, np.ones((3, 3), np.uint8), borderType=cv2.BORDER_CONSTANT) - sk_u8
+    ey, ex = np.where(out & (deg == 1))
+    if len(ey) == 0:
+        return out, 0
+
+    nbr8 = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+    endpoints: list[tuple[int, int, float, float]] = []
+    for y0, x0 in zip(ey.tolist(), ex.tolist()):
+        cur = (y0, x0)
+        vis = {cur}
+        chain = [cur]
+        for _ in range(8):
+            nxt = None
+            for dy, dx in nbr8:
+                ny, nx = cur[0] + dy, cur[1] + dx
+                if 0 <= ny < h2 and 0 <= nx < w2 and out[ny, nx] and (ny, nx) not in vis:
+                    nxt = (ny, nx)
+                    break
+            if nxt is None:
+                break
+            vis.add(nxt)
+            chain.append(nxt)
+            cur = nxt
+            if deg[ny, nx] >= 3:
+                break
+        if len(chain) < 3:
+            continue
+        ty = float(chain[0][0] - chain[-1][0])
+        tx = float(chain[0][1] - chain[-1][1])
+        tn = math.hypot(tx, ty)
+        if tn < 1e-4:
+            continue
+        endpoints.append((y0, x0, ty / tn, tx / tn))
+
+    n_ep = len(endpoints)
+    used_ep = [False] * n_ep
+    n_healed = 0
+
+    def _draw_hermite(y0: int, x0: int, ty0: float, tx0: float, y1: int, x1: int, ty1: float, tx1: float) -> list[tuple[int, int]]:
+        dist = math.hypot(x1 - x0, y1 - y0)
+        steps = max(4, int(math.ceil(dist * 2.0)))
+        hl = dist * 0.45
+        pts = []
+        seen = set()
+        for k in range(1, steps):
+            u = k / float(steps)
+            u2 = u * u
+            u3 = u2 * u
+            h00 = 2 * u3 - 3 * u2 + 1
+            h10 = u3 - 2 * u2 + u
+            h01 = -2 * u3 + 3 * u2
+            h11 = u3 - u2
+            py = int(round(h00 * y0 + h10 * (hl * ty0) + h01 * y1 + h11 * (hl * (-ty1))))
+            px = int(round(h00 * x0 + h10 * (hl * tx0) + h01 * x1 + h11 * (hl * (-tx1))))
+            if 0 <= py < h2 and 0 <= px < w2 and (py, px) not in seen:
+                seen.add((py, px))
+                pts.append((py, px))
+        return pts
+
+    cands = []
+    for i in range(n_ep):
+        y0, x0, ty0, tx0 = endpoints[i]
+        for j in range(i + 1, n_ep):
+            y1, x1, ty1, tx1 = endpoints[j]
+            dy, dx = float(y1 - y0), float(x1 - x0)
+            dist = math.hypot(dx, dy)
+            if dist < 2.0 or dist > max_ee_gap:
+                continue
+            uy, ux = dy / dist, dx / dist
+            c0 = ty0 * uy + tx0 * ux
+            c1 = -(ty1 * uy + tx1 * ux)
+            if c0 >= 0.78 and c1 >= 0.78:
+                cands.append((dist / max(0.5 * (c0 + c1), 0.1), i, j))
+    cands.sort(key=lambda t: t[0])
+
+    for _, i, j in cands:
+        if used_ep[i] or used_ep[j]:
+            continue
+        y0, x0, ty0, tx0 = endpoints[i]
+        y1, x1, ty1, tx1 = endpoints[j]
+        pts = _draw_hermite(y0, x0, ty0, tx0, y1, x1, ty1, tx1)
+        if not pts:
+            continue
+        pys = [p[0] for p in pts]
+        pxs = [p[1] for p in pts]
+        if np.any(forbid_mask[pys, pxs]):
+            continue
+        if float(np.mean(bnd_2x[pys, pxs])) >= 0.30 or float(np.mean(ctr_2x[pys, pxs])) >= 0.10:
+            for py, px in pts:
+                out[py, px] = True
+            used_ep[i] = True
+            used_ep[j] = True
+            n_healed += 1
+
+    for i in range(n_ep):
+        if used_ep[i]:
+            continue
+        y0, x0, ty0, tx0 = endpoints[i]
+        hit = None
+        pts = []
+        for s in range(2, max_et_gap + 1):
+            py = int(round(y0 + ty0 * s))
+            px = int(round(x0 + tx0 * s))
+            if not (0 <= py < h2 and 0 <= px < w2):
+                break
+            if forbid_mask[py, px]:
+                pts = []
+                break
+            if out[py, px] and s >= 3:
+                hit = (py, px)
+                break
+            pts.append((py, px))
+        if hit is not None and pts:
+            pys = [p[0] for p in pts]
+            pxs = [p[1] for p in pts]
+            if float(np.mean(bnd_2x[pys, pxs])) >= 0.32 or float(np.mean(ctr_2x[pys, pxs])) >= 0.12:
+                for py, px in pts:
+                    out[py, px] = True
+                used_ep[i] = True
+                n_healed += 1
+
+    return skeletonize(out), n_healed
+
+
+def _measure_2c_smooth_halfwidth_2x(
+    skel: np.ndarray,
+    ink_edge_2x: np.ndarray,
+    nx2: np.ndarray,
+    ny2: np.ndarray,
+    hw_min_1x: float,
+    hw_max_1x: float,
+    weak_weight: float = 0.65,
+    smooth_sigma_s: float = 9.0,
+    max_slope_per_px: float = 0.035,
+) -> np.ndarray:
+    """Measure stroke half-width weakly guided by `2c (v4.ink_edge)` along the normal `(-ty, tx)`,
+    clamped to `[hw_min_1x, hw_max_1x]`, then smoothed strictly along 1D skeleton arclength with
+    slope clamping so ZERO staircase width jumps can ever occur."""
+    h2, w2 = skel.shape
+    hw_min_2x = hw_min_1x * 2.0
+    hw_max_2x = hw_max_1x * 2.0
+    hw_mid_2x = 0.5 * (hw_min_2x + hw_max_2x)
+    hw_map = np.full((h2, w2), hw_mid_2x, dtype=np.float32)
+    if not np.any(skel):
+        return hw_map
+
+    sy, sx = np.where(skel)
+    snx = nx2[sy, sx]
+    sny = ny2[sy, sx]
+    edge_sm = cv2.GaussianBlur(ink_edge_2x, (0, 0), 0.8)
+
+    r_min = max(1.0, hw_min_2x * 0.75)
+    r_max = min(14.0, hw_max_2x * 1.45)
+    radii = np.linspace(r_min, r_max, 18, dtype=np.float32)
+
+    best_ep = np.full(len(sy), -1.0, dtype=np.float32)
+    best_rp = np.full(len(sy), hw_mid_2x, dtype=np.float32)
+    best_em = np.full(len(sy), -1.0, dtype=np.float32)
+    best_rm = np.full(len(sy), hw_mid_2x, dtype=np.float32)
+
+    sy_f = sy.astype(np.float32)
+    sx_f = sx.astype(np.float32)
+    for r in radii.tolist():
+        yp = np.clip(np.rint(sy_f + sny * r).astype(np.intp), 0, h2 - 1)
+        xp = np.clip(np.rint(sx_f + snx * r).astype(np.intp), 0, w2 - 1)
+        vp = edge_sm[yp, xp]
+        mp = vp > best_ep
+        best_ep[mp] = vp[mp]
+        best_rp[mp] = r
+
+        ym = np.clip(np.rint(sy_f - sny * r).astype(np.intp), 0, h2 - 1)
+        xm = np.clip(np.rint(sx_f - snx * r).astype(np.intp), 0, w2 - 1)
+        vm = edge_sm[ym, xm]
+        mm = vm > best_em
+        best_em[mm] = vm[mm]
+        best_rm[mm] = r
+
+    conf_2c = np.clip(np.minimum(best_ep, best_em) / 0.65, 0.0, 1.0) * weak_weight
+    raw_2c_hw = 0.5 * (best_rp + best_rm)
+    hw_raw_pts = np.clip((1.0 - conf_2c) * hw_mid_2x + conf_2c * raw_2c_hw, hw_min_2x, hw_max_2x)
+    hw_map[sy, sx] = hw_raw_pts
+
+    sk_u8 = skel.astype(np.uint8)
+    deg = cv2.filter2D(sk_u8, -1, np.ones((3, 3), np.uint8), borderType=cv2.BORDER_CONSTANT) - sk_u8
+    br_mask = skel & (deg < 3)
+    br_cc = sk_label(br_mask, connectivity=2)
+    n_br = int(br_cc.max())
+    nbr8 = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+    if n_br > 0:
+        objs = find_objects(br_cc)
+        for bid in range(1, n_br + 1):
+            sl = objs[bid - 1]
+            if sl is None:
+                continue
+            ys_l, xs_l = np.where(br_cc[sl] == bid)
+            if len(ys_l) < 4:
+                continue
+            y_off, x_off = int(sl[0].start), int(sl[1].start)
+            pix = {(int(y) + y_off, int(x) + x_off) for y, x in zip(ys_l, xs_l)}
+            adj = {p: [(p[0] + dy, p[1] + dx) for dy, dx in nbr8 if (p[0] + dy, p[1] + dx) in pix] for p in pix}
+            ends = [p for p, nbs in adj.items() if len(nbs) <= 1]
+            start_p = min(ends) if ends else min(pix)
+            is_closed = len(ends) == 0
+            ord_pts = [start_p]
+            vis = {start_p}
+            cur = start_p
+            while True:
+                nxt = next((q for q in adj[cur] if q not in vis), None)
+                if nxt is None:
+                    break
+                vis.add(nxt)
+                ord_pts.append(nxt)
+                cur = nxt
+            oy = np.array([p[0] for p in ord_pts], dtype=np.intp)
+            ox = np.array([p[1] for p in ord_pts], dtype=np.intp)
+            vals = hw_map[oy, ox].astype(np.float64)
+            sm = gaussian_filter1d(vals, sigma=smooth_sigma_s, mode="wrap" if is_closed else "nearest")
+            for k in range(1, len(sm)):
+                sm[k] = min(sm[k], sm[k - 1] + max_slope_per_px)
+                sm[k] = max(sm[k], sm[k - 1] - max_slope_per_px)
+            for k in range(len(sm) - 2, -1, -1):
+                sm[k] = min(sm[k], sm[k + 1] + max_slope_per_px)
+                sm[k] = max(sm[k], sm[k + 1] - max_slope_per_px)
+            hw_map[oy, ox] = np.clip(sm, hw_min_2x, hw_max_2x).astype(np.float32)
+
+    jy, jx = np.where(skel & (deg >= 3))
+    for yj, xj in zip(jy.tolist(), jx.tolist()):
+        nb_v = [float(hw_map[yj + dy, xj + dx]) for dy, dx in nbr8 if 0 <= yj + dy < h2 and 0 <= xj + dx < w2 and br_mask[yj + dy, xj + dx]]
+        if nb_v:
+            hw_map[yj, xj] = float(np.mean(nb_v))
+
+    return hw_map
+
+
 def build_continuous_ink_layer_2x(
     sr_2x: np.ndarray,
     lab_2x: np.ndarray,
@@ -499,6 +754,7 @@ def build_continuous_ink_layer_2x(
     force_21ch_fallback: bool,
     target_colors: int = 128,
     grad_mask_2x: np.ndarray | None = None,
+    ink_width_range: tuple[float, float] | None = (1.4, 3.3),
     prog_cb: Callable[[float, str], None],
 ) -> InkLayerBundle:
     """Build the continuous `2x` sRGB-calibrated ink field and compile Layer-2 closed ink shapes."""
@@ -720,6 +976,9 @@ def build_continuous_ink_layer_2x(
         & (~is_bright_pocket)
     )
     if head_ink_valid and (not force_21ch_fallback):
+        # On dark-ink scenes, bright chromatic color-fill seams (L>=0.46 & C>=0.065, e.g. pink/cyan/yellow stripes)
+        # belong to the planar color layer, NOT to `ink_mask_2x` (where broken detections shatter watershed fences).
+        not_bright_color_seam = (~((chroma_2x >= 0.065) & (l_2x >= 0.46))) if (float(ink_anchor_lab[0]) < 0.25) else True
         two_sided_thin_seed = (
             source_support
             & (bnd_2x >= 0.78)
@@ -735,6 +994,7 @@ def build_continuous_ink_layer_2x(
                 & (cel_excess < 0.26)
                 & (trough_2x >= 0.012)
                 & (chroma_2x < 0.16)
+                & not_bright_color_seam
             )
             | two_sided_thin_seed
         ) & step_guard_ok & (~is_bright_pocket)
@@ -747,7 +1007,7 @@ def build_continuous_ink_layer_2x(
         )
         v4_pale_track = v4_pale_seed | (
             (
-                (((bnd_2x >= 0.34) | (ink_ctr_2x >= 0.28)) & (cel_excess < 0.28) & (trough_2x >= 0.012) & (chroma_2x < 0.16))
+                (((bnd_2x >= 0.34) | (ink_ctr_2x >= 0.28)) & (cel_excess < 0.28) & (trough_2x >= 0.012) & (chroma_2x < 0.16) & not_bright_color_seam)
                 | two_sided_thin_track
             )
             & step_guard_ok
@@ -803,11 +1063,19 @@ def build_continuous_ink_layer_2x(
     thin_cnn_support = is_thin_crest & (ink_ctr_2x >= 0.38) & (trough_2x >= 0.035) & (~is_bright_pocket)
     color_valley_support = (color_valley_2x >= 0.11) & ((ink_ctr_2x >= 0.30) | (bnd_2x >= 0.42)) & (~is_bright_pocket)
     eff_support = source_support | thin_cnn_support | color_valley_support | aa_rim_ok
+    not_bright_vivid_stripe = (
+        ~((chroma_2x >= 0.065) & (l_2x >= 0.46))
+        if (float(ink_anchor_lab[0]) < 0.25)
+        else ~((chroma_2x >= 0.14) & (l_2x >= 0.48))
+    )
     stage2_vivid_rescue = np.zeros((h2, w2), dtype=np.float32)
     if head_ink_valid and (not force_21ch_fallback):
+        # Never pull bright colored fill stripes/seams into `ink_mask_2x`, where they shatter watershed fences
+        # or create black needle spikes when touching dark outlines.
         s2_ok = (
             (ink_ctr_2x >= 0.42)
             & (~is_bright_pocket)
+            & not_bright_vivid_stripe
             & (source_support | (color_valley_2x >= 0.08) | ((ink_ctr_2x >= 0.46) & (l_open_med - l_2x >= 0.025) & (l_2x <= 0.58)))
         )
         stage2_vivid_rescue = np.where(s2_ok, np.clip(0.18 + 0.85 * ink_ctr_2x, 0.52, 0.92), 0.0).astype(np.float32)
@@ -822,6 +1090,7 @@ def build_continuous_ink_layer_2x(
         & (~existing_ink_halo)
         & (bnd_2x >= 0.65)
         & (~is_bright_pocket)
+        & not_bright_vivid_stripe
         & (color_valley_2x >= 0.115)
     )
     if np.any(bnd_valley_ok):
@@ -838,20 +1107,121 @@ def build_continuous_ink_layer_2x(
         bnd_valley_ok = bnd_valley_ok & b_keep[bcc_map]
     bnd_line_rescue = np.where(bnd_valley_ok, np.clip(0.42 + 0.55 * bnd_2x, 0.62, 0.90), 0.0).astype(np.float32)
     source_guard_rejected = int(np.count_nonzero((f_dark_base >= 0.50) & ~eff_support))
-    f_core_raw = np.clip(np.where(is_bright_pocket, 0.0, np.maximum.reduce([
-        np.where(eff_support, f_dark_base, 0.0), f_light_card, stage2_vivid_rescue, bnd_line_rescue])), 0.0, 1.0).astype(np.float32)
-    retained_support = eff_support | (f_light_card > 0.10) | (stage2_vivid_rescue > 0.10) | (bnd_line_rescue > 0.10)
-    ink_edge_2x = np.where(retained_support, ink_edge_2x, 0.0).astype(np.float32)
-    cnn_ink_sup = np.where(retained_support, cnn_ink_sup, 0.0).astype(np.float32)
-    f_healed_2x, n_healed_gaps = _heal_colinear_ink_gaps_2x(
-        f_core_raw, trough_2x, cnn_ink_sup, l_2x,
-        forbid_mask=(is_sep_ridge_2x | is_slit_gap_2x), max_gap=24, bnd_2x=bnd_2x,
-    )
-    f_healed_2x = np.where(is_sep_ridge_2x, 0.0, f_healed_2x)
-    f_smooth_2x = cv2.GaussianBlur(f_healed_2x, (0, 0), 0.72)
+    # Strict `ink - highlight` set difference on dark-ink scenes (never touching white lines on dark backgrounds):
+    # Specular / bright highlight color blocks are unconditionally subtracted from `ink_mask_2x` and forbidden from
+    # colinear gap-healing so ink strokes never swallow, bleed into, or bridge across highlights.
+    if (not dark_bg_scene) and float(ink_anchor_lab[0]) < 0.45:
+        if v4.highlight is not None:
+            hi_cnn_2x = cv2.resize(v4.highlight.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
+            highlight_mask_2x = (hi_cnn_2x >= 0.42) & (y_min3 >= 0.30) & (ink_ctr_2x < 0.40)
+        else:
+            l_loc11_h = cv2.boxFilter(l_2x, -1, (11, 11), normalize=True)
+            highlight_mask_2x = (
+                (
+                    ((l_2x >= 0.78) & (l_2x > l_loc11_h + 0.045) & (y_min3 >= 0.35))
+                    | ((l_2x >= 0.88) & (chroma_2x < 0.055) & (y_min3 >= 0.50))
+                )
+                & (ink_ctr_2x < 0.40)
+            )
+    else:
+        highlight_mask_2x = np.zeros((h2, w2), dtype=bool)
 
-    ink_bin_raw = f_smooth_2x >= 0.50
-    if float(ink_anchor_lab[0]) < 0.45 and np.any(~ink_bin_raw):
+    use_2b2c_adaptive = (
+        ink_width_range is not None
+        and head_ink_valid
+        and (not force_21ch_fallback)
+        and float(ink_anchor_lab[0]) < 0.45
+        and float(ink_ctr_2x.max()) >= 0.30
+    )
+    if use_2b2c_adaptive:
+        w_min_px = max(0.6, float(ink_width_range[0]))
+        w_max_px = max(w_min_px, float(ink_width_range[1]))
+        hw_min_1x, hw_max_1x = 0.5 * w_min_px, 0.5 * w_max_px
+
+        tx2 = cv2.resize(v4.tx.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
+        ty2 = cv2.resize(v4.ty.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
+        tlen = np.maximum(np.hypot(tx2, ty2), 1e-6)
+        nx2 = -ty2 / tlen
+        ny2 = tx2 / tlen
+
+        # Normal-direction 1D NMS on 2b (`ink_ctr_2x`) — relies directly on the retrained V4 CNN
+        # without heuristic two-sided OKLab cloud gating.
+        yy_g, xx_g = np.mgrid[0:h2, 0:w2].astype(np.float32)
+        ctr_sm = cv2.GaussianBlur(ink_ctr_2x, (0, 0), 0.75)
+        cm1 = _sample_f32(ctr_sm, yy_g - 1.5 * ny2, xx_g - 1.5 * nx2)
+        cp1 = _sample_f32(ctr_sm, yy_g + 1.5 * ny2, xx_g + 1.5 * nx2)
+        cm3 = _sample_f32(ctr_sm, yy_g - 4.0 * ny2, xx_g - 4.0 * nx2)
+        cp3 = _sample_f32(ctr_sm, yy_g + 4.0 * ny2, xx_g + 4.0 * nx2)
+
+        is_crest = (ctr_sm >= cm1 - 0.004) & (ctr_sm >= cp1 - 0.004)
+        prom = ctr_sm - 0.5 * (cm3 + cp3)
+        min_flank_drop = ctr_sm - np.maximum(cm3, cp3)
+
+        valid_domain = (~highlight_mask_2x) & ((bnd_2x >= 0.35) | (ctr_sm >= 0.45))
+        hi_ridge = valid_domain & is_crest & (ctr_sm >= 0.45) & (prom >= 0.14)
+        lo_ridge = valid_domain & is_crest & (ctr_sm >= 0.26) & (prom >= 0.08) & (min_flank_drop >= 0.04)
+
+        # True hysteresis: only keep `lo_ridge` pixels that connect to a high-confidence `hi_ridge` seed,
+        # rejecting isolated low-confidence purple haze inside flat/highlighted bands.
+        cand_ridge = cv2.morphologyEx((hi_ridge | lo_ridge).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)) > 0
+        cand_ridge &= valid_domain
+        if np.any(hi_ridge):
+            cr_cc = sk_label(cand_ridge, connectivity=2)
+            has_hi = np.zeros(int(cr_cc.max()) + 1, dtype=bool)
+            has_hi[cr_cc[hi_ridge]] = True
+            has_hi[0] = False
+            comb = has_hi[cr_cc]
+        else:
+            comb = np.zeros((h2, w2), dtype=bool)
+        skel_raw = skeletonize(comb)
+
+        sk_cc = sk_label(skel_raw, connectivity=2)
+        n_sk = int(sk_cc.max())
+        skel = np.zeros((h2, w2), dtype=bool)
+        if n_sk > 0:
+            sk_a = np.bincount(sk_cc.ravel(), minlength=n_sk + 1)
+            sk_ctr = np.bincount(sk_cc.ravel(), weights=ctr_sm.ravel(), minlength=n_sk + 1) / np.maximum(sk_a, 1)
+            sk_prom = np.bincount(sk_cc.ravel(), weights=prom.ravel(), minlength=n_sk + 1) / np.maximum(sk_a, 1)
+            sk_hi = np.bincount(sk_cc.ravel(), weights=hi_ridge.astype(np.float32).ravel(), minlength=n_sk + 1)
+            keep_sk = (
+                ((sk_a >= 10) & (sk_ctr >= 0.44) & (sk_prom >= 0.12))
+                | ((sk_a >= 12) & (sk_hi >= 6) & (sk_ctr >= 0.36))
+            )
+            keep_sk[0] = False
+            skel = keep_sk[sk_cc]
+
+        # 1D skeleton gap healing BEFORE smooth adaptive width expansion
+        skel, n_healed_gaps = _heal_1d_skeleton_gaps_2x(
+            skel, ctr_sm, bnd_2x, forbid_mask=highlight_mask_2x, max_ee_gap=22, max_et_gap=14,
+        )
+        hw_map_2x = _measure_2c_smooth_halfwidth_2x(
+            skel, ink_edge_2x, nx2, ny2, hw_min_1x=hw_min_1x, hw_max_1x=hw_max_1x,
+            weak_weight=0.65, smooth_sigma_s=9.0, max_slope_per_px=0.035,
+        )
+        if np.any(skel):
+            dist_sk, (ny_sk, nx_sk) = distance_transform_edt(~skel, return_indices=True)
+            local_hw = hw_map_2x[ny_sk, nx_sk]
+            f_smooth_2x = np.clip(0.5 + (local_hw - dist_sk) / 1.4, 0.0, 1.0).astype(np.float32)
+            f_smooth_2x = np.where(highlight_mask_2x, 0.0, f_smooth_2x)
+        else:
+            f_smooth_2x = np.zeros((h2, w2), dtype=np.float32)
+        ink_bin_raw = f_smooth_2x >= 0.50
+    else:
+        f_core_raw = np.clip(np.where(is_bright_pocket | highlight_mask_2x, 0.0, np.maximum.reduce([
+            np.where(eff_support, f_dark_base, 0.0), f_light_card, stage2_vivid_rescue, bnd_line_rescue])), 0.0, 1.0).astype(np.float32)
+        retained_support = (eff_support | (f_light_card > 0.10) | (stage2_vivid_rescue > 0.10) | (bnd_line_rescue > 0.10)) & (~highlight_mask_2x)
+        ink_edge_2x = np.where(retained_support, ink_edge_2x, 0.0).astype(np.float32)
+        cnn_ink_sup = np.where(retained_support, cnn_ink_sup, 0.0).astype(np.float32)
+        f_healed_2x, n_healed_gaps = _heal_colinear_ink_gaps_2x(
+            f_core_raw, trough_2x, cnn_ink_sup, l_2x,
+            forbid_mask=(is_sep_ridge_2x | is_slit_gap_2x | highlight_mask_2x), max_gap=24, bnd_2x=bnd_2x,
+        )
+        f_healed_2x = np.where(is_sep_ridge_2x | highlight_mask_2x, 0.0, f_healed_2x)
+        f_smooth_2x = cv2.GaussianBlur(f_healed_2x, (0, 0), 0.72)
+        if np.any(highlight_mask_2x):
+            f_smooth_2x = np.where(highlight_mask_2x, 0.0, f_smooth_2x)
+        ink_bin_raw = f_smooth_2x >= 0.50
+    if (not use_2b2c_adaptive) and float(ink_anchor_lab[0]) < 0.45 and np.any(~ink_bin_raw):
         hole_cc = sk_label(~ink_bin_raw, connectivity=1)
         n_hc = int(hole_cc.max())
         if n_hc > 0:

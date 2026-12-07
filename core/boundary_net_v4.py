@@ -50,6 +50,7 @@ class BoundaryContourNetV4(nn.Module if nn is not None else object):
             _DSConvBlock(base, base // 2),
             nn.Conv2d(base // 2, 4, 1),
         )
+        self.head_highlight = nn.Sequential(_DSConvBlock(base, base // 2), nn.Conv2d(base // 2, 1, 1))
 
     def load_v3_warmstart(self, pt_path: Path) -> None:
         """Load 100% of backbone + original 9-channel heads from `weights/boundary_contour_g0.pt`."""
@@ -57,10 +58,10 @@ class BoundaryContourNetV4(nn.Module if nn is not None else object):
         self.base_net.load_state_dict(sd, strict=True)
 
     def load_v4_warmstart(self, pt_path: Path) -> None:
-        """Load 21-channel (or full 25-channel) v4 checkpoint, verifying zero missing keys outside `head_ink`."""
+        """Load 21/25/26-channel v4 checkpoint, allowing only newly added `head_ink` / `head_highlight` keys."""
         sd = torch.load(pt_path, map_location="cpu", weights_only=True)
         missing, unexpected = self.load_state_dict(sd, strict=False)
-        bad_missing = [k for k in missing if not k.startswith("head_ink.")]
+        bad_missing = [k for k in missing if not (k.startswith("head_ink.") or k.startswith("head_highlight."))]
         if bad_missing or unexpected:
             raise RuntimeError(f"Unexpected state_dict mismatch: missing={bad_missing}, unexpected={unexpected}")
 
@@ -83,7 +84,8 @@ class BoundaryContourNetV4(nn.Module if nn is not None else object):
         g_log = self.head_geo(u1)              # ch 17..18: kx, ky
         n_log = self.head_nodes(u1)            # ch 19..20: g1, junction
         i_log = self.head_ink(u1)              # ch 21..24: ink_cov, ink_edge, ink_center, ink_half_w
-        return torch.cat([c_log, v_log, r_log, g_log, n_log, i_log], dim=1)
+        h_log = self.head_highlight(u1)        # ch 25: specular highlight / bright shine coverage
+        return torch.cat([c_log, v_log, r_log, g_log, n_log, i_log, h_log], dim=1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return torch.sigmoid(self.forward_logits(x))
@@ -151,7 +153,7 @@ def infer_v4_field_onnx(
         deep_int = (p1[CH_BOUNDARY] < 0.06) & (b_up < 0.08)
         p1[CH_FG_COV] = np.where(deep_int, np.maximum(p1[CH_FG_COV], 0.85 * fg_up), p1[CH_FG_COV])
         p1[CH_THICKNESS] = np.maximum(p1[CH_THICKNESS], np.clip(thk_up * 2.0, 0.0, 1.0) * 0.85)
-        if p1.shape[0] >= V4_OUT_CH:
+        if p1.shape[0] >= 25:
             ink_up = cv2.resize(p_half[CH_INK_COV], (w, h), interpolation=cv2.INTER_LINEAR)
             hw_up = cv2.resize(p_half[CH_INK_HALF_W], (w, h), interpolation=cv2.INTER_LINEAR)
             bold_ink_int = (p1[CH_BOUNDARY] < 0.08) & (p1[CH_INK_COV] >= 0.24) & (ink_up >= 0.65)

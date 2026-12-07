@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Lumina-Bezier-Vec Studio · 25通道闭合贝塞尔矢量化工作台</title>
+<title>Lumina-Bezier-Vec Studio · 26通道闭合贝塞尔矢量化工作台</title>
 <link rel="icon" href="/favicon.ico">
 <style>
 :root[data-theme="light"] {
@@ -1216,6 +1216,32 @@ header {
   color: #fff;
 }
 .hitem .hacts button.warn { background: var(--err); }
+/* Inline Click-to-Edit Numeric Readout */
+.val-edit {
+  cursor: text;
+  border-bottom: 1px dashed color-mix(in srgb, var(--accent) 55%, transparent);
+  padding: 1px 4px;
+  border-radius: 5px;
+  transition: background .14s, border-color .14s;
+  font-variant-numeric: tabular-nums;
+}
+.val-edit:hover {
+  background: var(--accent-soft);
+  border-bottom-color: var(--accent);
+}
+.val-input {
+  width: 68px;
+  padding: 1px 5px;
+  border-radius: 6px;
+  border: 1.5px solid var(--accent);
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 700;
+  text-align: right;
+  outline: none;
+  font-variant-numeric: tabular-nums;
+}
 </style>
 </head>
 <body>
@@ -1226,13 +1252,13 @@ header {
     <div>
       <div class="brand-title">
         <h1>Lumina-Bezier-Vec Studio</h1>
-        <span class="ver-pill" id="verPill">v4.2 · 25ch V4</span>
+        <span class="ver-pill" id="verPill">v4.5 · 26ch V4</span>
       </div>
       <div class="brand-sub">连续闭合三次贝塞尔线稿 × 共享半边零重叠贴合分阶矢量引擎</div>
     </div>
   </div>
   <div class="hdr-right">
-    <div class="health-pill" title="单模型 25 通道 BoundaryContourNetV4 ONNX 状态">
+    <div class="health-pill" title="单模型 26 通道 BoundaryContourNetV4 ONNX（含 ch25 高光通道）状态">
       <i class="dot" id="hdot"></i>
       <span id="htext">正在连接引擎…</span>
     </div>
@@ -1289,7 +1315,7 @@ header {
         <div class="env-part">
           <div class="env-part-hdr">
             <b>1 · 色彩（量化色彩数量）</b>
-            <span class="val" id="gradColorsVal">128 色</span>
+            <span class="val val-edit" id="gradColorsVal" title="点击数字直接输入修改">128 色</span>
           </div>
           <div class="env-slider-row">
             <small>48</small>
@@ -1314,7 +1340,7 @@ header {
           <div class="env-part-hdr">
             <b>3 · 线条（允许吞掉最长线条）</b>
             <div style="display:flex;align-items:center;gap:8px;">
-              <span class="val" id="gradLineVal">36 px</span>
+              <span class="val val-edit" id="gradLineVal" title="点击数字直接输入修改">36 px</span>
               <button type="button" class="line-prev-btn" id="previewLineBtn" title="在原图上展示并拖动修改样例线条长度">预览</button>
             </div>
           </div>
@@ -1322,6 +1348,50 @@ header {
             <small>0</small>
             <input type="range" id="gradLineSlider" min="0" max="300" step="1" value="36">
             <small>300</small>
+          </div>
+        </div>
+      </div>
+
+      <!-- Ink Width Range & Jaggedness / Arc Smoothing Controls -->
+      <div class="card sec env-card" id="geomCard">
+        <div class="sec-hdr">
+          <h2>墨线与锯齿精调</h2>
+          <span>点击数字可直接输入</span>
+        </div>
+
+        <div class="env-part">
+          <div class="env-part-hdr">
+            <b>1 · 墨线最小宽度</b>
+            <span class="val val-edit" id="inkMinVal" title="点击数字直接输入修改">1.4 px</span>
+          </div>
+          <div class="env-slider-row">
+            <small>0.4</small>
+            <input type="range" id="inkMinSlider" min="0.4" max="6.0" step="0.1" value="1.4">
+            <small>6.0</small>
+          </div>
+        </div>
+
+        <div class="env-part">
+          <div class="env-part-hdr">
+            <b>2 · 墨线最大宽度</b>
+            <span class="val val-edit" id="inkMaxVal" title="点击数字直接输入修改">3.3 px</span>
+          </div>
+          <div class="env-slider-row">
+            <small>0.6</small>
+            <input type="range" id="inkMaxSlider" min="0.6" max="10.0" step="0.1" value="3.3">
+            <small>10.0</small>
+          </div>
+        </div>
+
+        <div class="env-part">
+          <div class="env-part-hdr">
+            <b>3 · 锯齿平滑跨度（默认 10 px）</b>
+            <span class="val val-edit" id="oscSpanVal" title="点击数字直接输入修改；0 px 为关闭">10.0 px</span>
+          </div>
+          <div class="env-slider-row">
+            <small>0</small>
+            <input type="range" id="oscSpanSlider" min="0" max="30" step="0.5" value="10.0">
+            <small>30</small>
           </div>
         </div>
       </div>
@@ -1356,7 +1426,7 @@ header {
           <button type="button" data-layer="ink" title="单独查看顶层 data-layer=ink 闭合墨线">仅墨线层</button>
           <button type="button" data-layer="color" title="单独查看底层 data-layer=color 零重叠贴合色块">仅色块层</button>
           <button type="button" data-layer="wireframe" title="透视查看每条闭合三次贝塞尔边界与贴合接缝">拓扑线框</button>
-          <button type="button" data-layer="heatmap" title="查看 25 通道 BoundaryContourNetV4 神经特征场">25ch 热力场</button>
+          <button type="button" data-layer="heatmap" title="查看 26 通道 BoundaryContourNetV4 神经特征场">26ch 热力场</button>
         </div>
 
         <div class="hud-grp">
@@ -1520,7 +1590,7 @@ header {
         <div class="tol-slider-row">
           <span style="font-size:12px;color:var(--muted)">精细度滑块</span>
           <input type="range" id="tolSlider" min="0.16" max="0.80" step="0.02" value="0.34">
-          <b id="tolSliderVal">0.34 px</b>
+          <b id="tolSliderVal" class="val-edit" title="点击数字直接输入修改">0.34 px</b>
         </div>
       </div>
 
@@ -1555,7 +1625,7 @@ header {
 
           <label class="sw-row" id="wrap25ch">
             <div class="sw-txt">
-              <b>25 通道全量神经矢量场（含三级健康自检）</b>
+              <b>26 通道全量神经矢量场（含 ch25 高光通道与三级健康自检）</b>
               <small>启用 head_ink 专头与 ridge_bins 亚像素投射；关闭后强制回退 21 通道安全代理场</small>
             </div>
             <span class="switch"><input type="checkbox" id="opt25ch" checked><i class="slider"></i></span>
@@ -1612,6 +1682,9 @@ let curPrep = 'auto';
 let curGradColors = 128;
 let curGradScope = 'large';
 let curGradMaxLine = 36;
+let curInkMin = 1.4;
+let curInkMax = 3.3;
+let curOscSpan = 10.0;
 let linePreviewOn = false;
 let lineCx = null, lineCy = null, lineAngle = 0;
 let pollTimer = null;
@@ -1635,6 +1708,70 @@ function setGradMaxLine(val) {
   $('#gradLineVal').textContent = `${curGradMaxLine} px`;
   if (linePreviewOn) renderLinePreview();
 }
+function setInkMin(val) {
+  curInkMin = Math.round(Math.max(0.4, Math.min(6.0, Number(val))) * 10) / 10;
+  if (curInkMax < curInkMin) {
+    curInkMax = curInkMin;
+    $('#inkMaxSlider').value = curInkMax.toFixed(1);
+    $('#inkMaxVal').textContent = `${curInkMax.toFixed(1)} px`;
+  }
+  $('#inkMinSlider').value = curInkMin.toFixed(1);
+  $('#inkMinVal').textContent = `${curInkMin.toFixed(1)} px`;
+  updateAdvStatus();
+}
+function setInkMax(val) {
+  curInkMax = Math.round(Math.max(0.6, Math.min(10.0, Number(val))) * 10) / 10;
+  if (curInkMax < curInkMin) {
+    curInkMin = Math.min(6.0, curInkMax);
+    $('#inkMinSlider').value = curInkMin.toFixed(1);
+    $('#inkMinVal').textContent = `${curInkMin.toFixed(1)} px`;
+  }
+  $('#inkMaxSlider').value = curInkMax.toFixed(1);
+  $('#inkMaxVal').textContent = `${curInkMax.toFixed(1)} px`;
+  updateAdvStatus();
+}
+function setOscSpan(val) {
+  curOscSpan = Math.round(Math.max(0.0, Math.min(30.0, Number(val))) * 10) / 10;
+  $('#oscSpanSlider').value = curOscSpan.toFixed(1);
+  $('#oscSpanVal').textContent = curOscSpan <= 0.05 ? '0.0 px (关)' : `${curOscSpan.toFixed(1)} px`;
+  updateAdvStatus();
+}
+
+function bindInlineNumberEdit(el, cfg) {
+  if (!el) return;
+  el.addEventListener('click', e => {
+    e.stopPropagation();
+    if (el.querySelector('input')) return;
+    const prevVal = cfg.get();
+    const inp = document.createElement('input');
+    inp.type = 'number';
+    inp.className = 'val-input';
+    inp.min = String(cfg.min);
+    inp.max = String(cfg.max);
+    inp.step = String(cfg.step);
+    inp.value = cfg.decimals > 0 ? Number(prevVal).toFixed(cfg.decimals) : String(Math.round(prevVal));
+    el.textContent = '';
+    el.appendChild(inp);
+    inp.focus();
+    inp.select();
+    let done = false;
+    const commit = (apply) => {
+      if (done) return;
+      done = true;
+      const raw = parseFloat(inp.value);
+      if (apply && Number.isFinite(raw)) {
+        cfg.set(Math.max(cfg.min, Math.min(cfg.max, raw)));
+      } else {
+        cfg.set(prevVal);
+      }
+    };
+    inp.addEventListener('keydown', ke => {
+      if (ke.key === 'Enter') { ke.preventDefault(); commit(true); }
+      else if (ke.key === 'Escape') { ke.preventDefault(); ke.stopPropagation(); commit(false); }
+    });
+    inp.addEventListener('blur', () => commit(true));
+  });
+}
 
 $('#gradColorsSlider').oninput = e => setGradColors(parseInt(e.target.value, 10));
 $('#gradScopeGroup').onclick = e => {
@@ -1642,6 +1779,16 @@ $('#gradScopeGroup').onclick = e => {
   if (b) setGradScope(b.dataset.scope);
 };
 $('#gradLineSlider').oninput = e => setGradMaxLine(parseInt(e.target.value, 10));
+$('#inkMinSlider').oninput = e => setInkMin(parseFloat(e.target.value));
+$('#inkMaxSlider').oninput = e => setInkMax(parseFloat(e.target.value));
+$('#oscSpanSlider').oninput = e => setOscSpan(parseFloat(e.target.value));
+
+bindInlineNumberEdit($('#gradColorsVal'), { get: () => curGradColors, set: setGradColors, min: 48, max: 256, step: 1, decimals: 0 });
+bindInlineNumberEdit($('#gradLineVal'), { get: () => curGradMaxLine, set: setGradMaxLine, min: 0, max: 300, step: 1, decimals: 0 });
+bindInlineNumberEdit($('#inkMinVal'), { get: () => curInkMin, set: setInkMin, min: 0.4, max: 6.0, step: 0.1, decimals: 1 });
+bindInlineNumberEdit($('#inkMaxVal'), { get: () => curInkMax, set: setInkMax, min: 0.6, max: 10.0, step: 0.1, decimals: 1 });
+bindInlineNumberEdit($('#oscSpanVal'), { get: () => curOscSpan, set: setOscSpan, min: 0, max: 30, step: 0.5, decimals: 1 });
+bindInlineNumberEdit($('#tolSliderVal'), { get: () => curTol, set: setTolerance, min: 0.16, max: 0.80, step: 0.01, decimals: 2 });
 
 function getSampleLineEndpoints() {
   const cx = lineCx != null ? lineCx : imgW * 0.5;
@@ -1742,6 +1889,8 @@ function updateAdvStatus() {
   if (mode !== 'layered-color') customCnt++;
   if (curPrep !== 'auto') customCnt++;
   if (Math.abs(curTol - 0.34) > 1e-3) customCnt++;
+  if (Math.abs(curInkMin - 1.4) > 1e-3 || Math.abs(curInkMax - 3.3) > 1e-3) customCnt++;
+  if (Math.abs(curOscSpan - 10.0) > 1e-3) customCnt++;
   if (!$('#optGrad').checked) customCnt++;
   if (!$('#optIslands').checked) customCnt++;
   if (!$('#optBg').checked) customCnt++;
@@ -1813,6 +1962,9 @@ $('#resetAdvBtn').onclick = () => {
   $('#opt25ch').checked = true;
   $('#optCpp').checked = true;
   setTolerance(0.34);
+  setInkMin(1.4);
+  setInkMax(3.3);
+  setOscSpan(10.0);
   syncModeOptions();
 };
 
@@ -1898,6 +2050,9 @@ $('#goBtn').onclick = () => {
   fd.append('target_colors', String(curGradColors));
   fd.append('grad_scope', curGradScope);
   fd.append('grad_max_line', String(curGradMaxLine));
+  fd.append('ink_min', curInkMin.toFixed(1));
+  fd.append('ink_max', curInkMax.toFixed(1));
+  fd.append('osc_span', curOscSpan.toFixed(1));
 
   $('#goBtn').disabled = true;
   showError('');
@@ -2436,7 +2591,7 @@ fetch('/healthz').then(r => r.json()).then(h => {
   } else {
     $('#htext').textContent = '缺少 weights/boundary_contour_v4.onnx';
   }
-  if (h.version) $('#verPill').textContent = `v${h.version} · 25ch V4`;
+  if (h.version) $('#verPill').textContent = `v${h.version} · 26ch V4`;
 }).catch(() => {
   $('#hdot').className = 'dot bad';
   $('#htext').textContent = '本地服务未连接';

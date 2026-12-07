@@ -30,6 +30,358 @@ from .ink_extract import InkLayerBundle, _seal_t_junctions_for_partition_2x
 from .source_accents import source_colour_accent_ids
 
 
+def _quantize_palette_similarity_first(
+    fine_labs: np.ndarray,
+    fine_w: np.ndarray,
+    color_cap: int,
+    *,
+    cw: float = 3.2,
+    tol_sim: float = 0.022,
+    area_gamma: float = 0.20,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Similarity-first two-stage agglomerative OKLab palette quantizer.
+
+    Stage A (pure color similarity, zero area bias):
+      Merges the closest color pairs (`dE <= tol_sim`) first regardless of pixel count,
+      so huge-area near-identical gradient bands consolidate first instead of stealing slots.
+    Stage B (color-dominated soft-area damping):
+      While alive clusters > `color_cap`, merges the pair minimizing
+      `dE(i, j)^2 * (w_i * w_j / (w_i + w_j))^area_gamma`, preserving small vivid accents.
+    """
+    n = len(fine_labs)
+    if n <= color_cap:
+        return np.arange(n, dtype=np.int32), fine_labs.astype(np.float32)
+
+    labs = fine_labs.astype(np.float64).copy()
+    weights = np.maximum(fine_w.astype(np.float64), 1.0).copy()
+
+    def _to_pts(lab_arr: np.ndarray) -> np.ndarray:
+        l_boost = 1.0 + 0.85 * np.clip((lab_arr[:, 0] - 0.75) / 0.25, 0.0, 1.0)
+        return np.column_stack([lab_arr[:, 0], lab_arr[:, 1] * cw * l_boost, lab_arr[:, 2] * cw * l_boost])
+
+    pts = _to_pts(labs)
+    chroma = np.hypot(labs[:, 1], labs[:, 2])
+    is_tinted = chroma >= 0.008
+    is_white = (labs[:, 0] >= 0.96) & (chroma < 0.006)
+
+    # Full pairwise perceptual squared-distance matrix (n, n)
+    sq_norm = np.sum(pts * pts, axis=1)
+    d2 = np.maximum(0.0, sq_norm[:, None] + sq_norm[None, :] - 2.0 * (pts @ pts.T))
+    # Guard: near-white achromatic centers get penalty against tinted regions (e.g. skin/blush)
+    if np.any(is_white) and np.any(is_tinted):
+        pen_mask = (is_tinted[:, None] & is_white[None, :]) | (is_white[:, None] & is_tinted[None, :])
+        d2[pen_mask] += 0.050
+    np.fill_diagonal(d2, np.inf)
+
+    alive = np.ones(n, dtype=bool)
+    n_alive = n
+    tol_sim2 = float(tol_sim * tol_sim)
+
+    def _merge_pair(i: int, j: int, cost_mat: np.ndarray | None = None) -> None:
+        nonlocal n_alive
+        wi, wj = weights[i], weights[j]
+        wn = wi + wj
+        labs[i] = (wi * labs[i] + wj * labs[j]) / wn
+        weights[i] = wn
+        alive[j] = False
+        n_alive -= 1
+
+        # Update point & white/tinted flags for merged cluster i
+        li, ai, bi = labs[i, 0], labs[i, 1], labs[i, 2]
+        lb = 1.0 + 0.85 * min(max((li - 0.75) / 0.25, 0.0), 1.0)
+        pts[i, 0] = li
+        pts[i, 1] = ai * cw * lb
+        pts[i, 2] = bi * cw * lb
+        ci = math.hypot(ai, bi)
+        is_tinted[i] = ci >= 0.008
+        is_white[i] = (li >= 0.96) and (ci < 0.006)
+
+        # Deactivate j
+        d2[j, :] = np.inf
+        d2[:, j] = np.inf
+        if cost_mat is not None:
+            cost_mat[j, :] = np.inf
+            cost_mat[:, j] = np.inf
+
+        # Recompute row/col i of d2
+        diff = pts - pts[i]
+        row_d2 = np.sum(diff * diff, axis=1)
+        if is_white[i]:
+            row_d2 = np.where(is_tinted, row_d2 + 0.050, row_d2)
+        elif is_tinted[i]:
+            row_d2 = np.where(is_white, row_d2 + 0.050, row_d2)
+        row_d2[~alive] = np.inf
+        row_d2[i] = np.inf
+        d2[i, :] = row_d2
+        d2[:, i] = row_d2
+
+        if cost_mat is not None:
+            w_eff = (weights[i] * weights) / np.maximum(weights[i] + weights, 1e-6)
+            row_c = row_d2 * (w_eff ** area_gamma)
+            row_c[~alive] = np.inf
+            row_c[i] = np.inf
+            cost_mat[i, :] = row_c
+            cost_mat[:, i] = row_c
+
+    # Stage A: Pure similarity-first merge (dE <= tol_sim), zero area bias
+    while n_alive > color_cap:
+        flat_idx = int(np.argmin(d2))
+        i, j = divmod(flat_idx, n)
+        if d2[i, j] > tol_sim2:
+            break
+        if i > j:
+            i, j = j, i
+        _merge_pair(i, j, None)
+
+    # Stage B: Similarity-dominated soft-area-damped agglomerative merge down to color_cap
+    if n_alive > color_cap:
+        w_eff_all = (weights[:, None] * weights[None, :]) / np.maximum(weights[:, None] + weights[None, :], 1e-6)
+        cost_mat = d2 * (w_eff_all ** area_gamma)
+        cost_mat[~alive, :] = np.inf
+        cost_mat[:, ~alive] = np.inf
+        np.fill_diagonal(cost_mat, np.inf)
+        while n_alive > color_cap:
+            flat_idx = int(np.argmin(cost_mat))
+            i, j = divmod(flat_idx, n)
+            if not math.isfinite(cost_mat[i, j]):
+                break
+            if i > j:
+                i, j = j, i
+            _merge_pair(i, j, cost_mat)
+
+    surv_idx = np.flatnonzero(alive)
+    c_labs = labs[surv_idx].copy()
+    c_pts = _to_pts(c_labs)
+    orig_pts = _to_pts(fine_labs.astype(np.float64))
+    orig_ch = np.hypot(fine_labs[:, 1], fine_labs[:, 2])
+    orig_tinted = orig_ch >= 0.008
+    c_ch = np.hypot(c_labs[:, 1], c_labs[:, 2])
+    c_white = (c_labs[:, 0] >= 0.96) & (c_ch < 0.006)
+
+    # Nearest-center assignment + one area-weighted mean polish pass
+    d2_final = (
+        np.sum(orig_pts ** 2, axis=1, keepdims=True)
+        + np.sum(c_pts ** 2, axis=1)[None, :]
+        - 2.0 * (orig_pts @ c_pts.T)
+    )
+    if np.any(c_white) and np.any(orig_tinted):
+        d2_final[np.ix_(orig_tinted, c_white)] += 0.050
+    assign = np.argmin(d2_final, axis=1).astype(np.int32)
+
+    used_k, inv_k = np.unique(assign, return_inverse=True)
+    final_labs = np.zeros((len(used_k), 3), dtype=np.float32)
+    for new_k, old_k in enumerate(used_k.tolist()):
+        m_k = assign == old_k
+        wk = fine_w[m_k]
+        w_sum = max(float(wk.sum()), 1e-6)
+        final_labs[new_k] = (np.sum(fine_labs[m_k] * wk[:, None], axis=0) / w_sum).astype(np.float32)
+    return inv_k.astype(np.int32), final_labs
+
+
+def _prune_interlocking_fingers_2x(
+    pal_grid: np.ndarray,
+    pal_labs: list[np.ndarray],
+    v4_corner: np.ndarray,
+    island_mask_2x: np.ndarray,
+    *,
+    open_radius_2x: int = 3,
+    min_finger_diag_2x: float = 8.0,
+    min_core_area_2x: int = 120,
+    n_passes: int = 3,
+) -> np.ndarray:
+    """Eliminate elongated thin interlocking fingers/tongues between adjacent color blocks
+    in `pal_grid` so contact interfaces become clean single-arc curves.
+
+    Strictly protects thin stripes/highlights (`core < min_core_area_2x` or `L >= 0.84`),
+    compact sharp corners (`bbox_diag < min_finger_diag_2x` or `v4_corner >= 0.45`),
+    localized color islands (`island_mask_2x`), and foreground/background boundaries.
+    """
+    h2, w2 = pal_grid.shape
+    grid = pal_grid.copy()
+    if h2 < 16 or w2 < 16 or int(grid.max()) < 1:
+        return grid
+
+    c2 = cv2.resize(v4_corner.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
+    k_diam = 2 * open_radius_2x + 1
+    k_ell = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_diam, k_diam))
+    k3 = np.ones((3, 3), np.uint8)
+    pad = open_radius_2x + 2
+
+    for _ in range(n_passes):
+        cc = sk_label(grid + 1, connectivity=1)
+        cc[grid < 0] = 0
+        n_cc = int(cc.max())
+        if n_cc < 2:
+            break
+        objs = find_objects(cc)
+        to_reassign = np.zeros((h2, w2), dtype=bool)
+
+        for cid in range(1, n_cc + 1):
+            sl = objs[cid - 1]
+            if sl is None:
+                continue
+            y0 = max(0, sl[0].start - pad)
+            y1 = min(h2, sl[0].stop + pad)
+            x0 = max(0, sl[1].start - pad)
+            x1 = min(w2, sl[1].stop + pad)
+            m = cc[y0:y1, x0:x1] == cid
+            if int(m.sum()) < 40:
+                continue
+            core = cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_OPEN, k_ell) > 0
+            if int(core.sum()) < min_core_area_2x:
+                continue
+            pid = int(grid[y0:y1, x0:x1][m][0])
+            if 0 <= pid < len(pal_labs) and float(pal_labs[pid][0]) >= 0.84:
+                continue
+            fingers = m & (~core)
+            if not np.any(fingers):
+                continue
+            fcc = sk_label(fingers, connectivity=1)
+            fobjs = find_objects(fcc)
+            for fid, fsl in enumerate(fobjs, start=1):
+                if fsl is None:
+                    continue
+                fm = fcc[fsl] == fid
+                fa = int(fm.sum())
+                if fa < 8:
+                    continue
+                fh = fsl[0].stop - fsl[0].start
+                fw = fsl[1].stop - fsl[1].start
+                fdiag = float(math.hypot(fh, fw))
+                if fdiag < min_finger_diag_2x or (fa / max(fdiag, 1.0)) > 4.8:
+                    continue
+                gy0, gy1 = y0 + fsl[0].start, y0 + fsl[0].stop
+                gx0, gx1 = x0 + fsl[1].start, x0 + fsl[1].stop
+                if np.any(island_mask_2x[gy0:gy1, gx0:gx1][fm]):
+                    continue
+                if float(np.max(c2[gy0:gy1, gx0:gx1][fm])) >= 0.45:
+                    continue
+                dil = cv2.dilate(fm.astype(np.uint8), k3) > 0
+                rim = dil & (~fm)
+                rim_vals = grid[gy0:gy1, gx0:gx1][rim]
+                if len(rim_vals) == 0 or float(np.mean(rim_vals < 0)) > 0.20:
+                    continue
+                other_fg = rim_vals[(rim_vals >= 0) & (rim_vals != pid)]
+                if len(other_fg) >= 0.50 * len(rim_vals):
+                    to_reassign[gy0:gy1, gx0:gx1][fm] = True
+
+        if not np.any(to_reassign):
+            break
+        valid = (grid >= 0) & (~to_reassign)
+        if not np.any(valid):
+            break
+        _, (ny, nx) = distance_transform_edt(~valid, return_indices=True)
+        grid[to_reassign] = grid[ny[to_reassign], nx[to_reassign]]
+
+    return grid
+
+
+def _smooth_planar_label_boundaries_2x(
+    pal_grid: np.ndarray,
+    v4_corner: np.ndarray,
+    ink_mask_2x: np.ndarray,
+    island_mask_2x: np.ndarray,
+    *,
+    sigma_2x: float = 2.4,
+    n_passes: int = 3,
+) -> np.ndarray:
+    """Curvature-flow Gaussian-weighted majority smoothing on internal color-to-color
+    seams of the `2x` discrete label grid to eliminate raster staircase teeth BEFORE
+    half-edge extraction (preserving exact zero-overlap/zero-gap topology).
+
+    Strictly protects:
+    - foreground/background boundaries (`pal_grid < 0`),
+    - ink-covered underfill (`ink_mask_2x`),
+    - localized color islands (`island_mask_2x`),
+    - sharp V4 corners (`v4_corner >= 0.35`),
+    - thin filaments/highlights (`max_dt < 2.2` at `2x`).
+    """
+    h2, w2 = pal_grid.shape
+    if h2 < 8 or w2 < 8 or int(pal_grid.max()) < 1:
+        return pal_grid
+
+    cc_pre = sk_label(pal_grid + 1, connectivity=1)
+    cc_pre[pal_grid < 0] = 0
+    n_cc = int(cc_pre.max())
+    if n_cc < 2:
+        return pal_grid
+
+    c2 = cv2.resize(v4_corner.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
+    is_bnd = np.zeros((h2, w2), dtype=bool)
+    is_bnd[:, :-1] |= (cc_pre[:, :-1] != cc_pre[:, 1:])
+    is_bnd[:, 1:] |= (cc_pre[:, :-1] != cc_pre[:, 1:])
+    is_bnd[:-1, :] |= (cc_pre[:-1, :] != cc_pre[1:, :])
+    is_bnd[1:, :] |= (cc_pre[:-1, :] != cc_pre[1:, :])
+    dt_all = cv2.distanceTransform((~is_bnd).astype(np.uint8), cv2.DIST_L2, 5)
+
+    max_dt = np.zeros(n_cc + 1, dtype=np.float32)
+    fg_m = cc_pre > 0
+    np.maximum.at(max_dt, cc_pre[fg_m], dt_all[fg_m])
+    protected_cc = max_dt < 2.2
+    protected_cc[0] = True
+
+    pal_lut = np.full(n_cc + 1, -1, dtype=np.int32)
+    pal_lut[cc_pre[fg_m]] = pal_grid[fg_m]
+
+    ksize = int(round(sigma_2x * 3.0)) * 2 + 1
+    ksize = max(5, min(17, ksize))
+    pad = ksize // 2
+
+    reg = cc_pre.copy()
+    guard_px = ink_mask_2x | island_mask_2x | (c2 >= 0.35)
+
+    for _ in range(n_passes):
+        bnd = np.zeros((h2, w2), dtype=bool)
+        hdiff = (reg[:, :-1] != reg[:, 1:]) & (reg[:, :-1] > 0) & (reg[:, 1:] > 0)
+        vdiff = (reg[:-1, :] != reg[1:, :]) & (reg[:-1, :] > 0) & (reg[1:, :] > 0)
+        bnd[:, :-1] |= hdiff
+        bnd[:, 1:] |= hdiff
+        bnd[:-1, :] |= vdiff
+        bnd[1:, :] |= vdiff
+        if not np.any(bnd):
+            break
+        band = cv2.dilate(bnd.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        elig = band & (reg > 0) & (~guard_px) & (~protected_cc[reg])
+        if not np.any(elig):
+            break
+
+        objs = find_objects(reg)
+        best_w = np.full((h2, w2), -1.0, dtype=np.float32)
+        best_l = reg.copy()
+
+        for cid in range(1, n_cc + 1):
+            if protected_cc[cid]:
+                continue
+            sl = objs[cid - 1]
+            if sl is None:
+                continue
+            y0 = max(0, sl[0].start - pad)
+            y1 = min(h2, sl[0].stop + pad)
+            x0 = max(0, sl[1].start - pad)
+            x1 = min(w2, sl[1].stop + pad)
+            elig_sub = elig[y0:y1, x0:x1]
+            if not np.any(elig_sub):
+                continue
+            mask_f = (reg[y0:y1, x0:x1] == cid).astype(np.float32)
+            w_sub = cv2.GaussianBlur(mask_f, (ksize, ksize), sigma_2x, borderType=cv2.BORDER_REPLICATE)
+            bw_sub = best_w[y0:y1, x0:x1]
+            better = elig_sub & (w_sub > bw_sub)
+            if np.any(better):
+                bw_sub[better] = w_sub[better]
+                best_l[y0:y1, x0:x1][better] = cid
+
+        accept = elig & (best_l != reg) & (best_w > 0.50)
+        if not np.any(accept):
+            break
+        reg[accept] = best_l[accept]
+
+    out = pal_grid.copy()
+    chg = reg != cc_pre
+    if np.any(chg):
+        out[chg] = pal_lut[reg[chg]]
+    return out
+
+
 def build_disjoint_color_layer_2x(
     rgb: np.ndarray,
     sr_2x: np.ndarray,
@@ -83,6 +435,19 @@ def build_disjoint_color_layer_2x(
     lab_den_2x = _denoise_color_with_v4_boundary_2x(
         rgb, v4.boundary, v4.ink_cov, w2, h2, sr_2x_override=sr_2x_override,
     )
+    # Enforce strict `(original - 3b)` set-difference color field: inpaint `ink_mask_2x` out of
+    # `lab_den_2x` from nearest non-ink (`~ink_mask_2x`) pixels so ink pixels never contaminate color sampling.
+    if np.any(ink_mask_2x) and np.any(~ink_mask_2x):
+        _, (ny_ni, nx_ni) = distance_transform_edt(ink_mask_2x, return_indices=True)
+        lab_den_2x = lab_den_2x.copy()
+        lab_den_2x[ink_mask_2x] = lab_den_2x[ny_ni[ink_mask_2x], nx_ni[ink_mask_2x]]
+
+    # CNN `ch 25: highlight` map at 2x for highlight-subtracted flat color sampling (`色块取色 - 高光`, 扁平化取色)
+    if v4.highlight is not None and float(v4.highlight.max()) >= 0.25:
+        hi_cnn_2x = cv2.resize(v4.highlight.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
+    else:
+        hi_cnn_2x = np.zeros((h2, w2), dtype=np.float32)
+    hi_mask_2x = hi_cnn_2x >= 0.38
     lab_w_2x = np.stack([lab_den_2x[:, :, 0], 2.0 * lab_den_2x[:, :, 1], 2.0 * lab_den_2x[:, :, 2]], axis=-1)
     chroma_den_2x = np.hypot(lab_den_2x[:, :, 1], lab_den_2x[:, :, 2])
     vivid_den_2x = chroma_den_2x >= 0.115
@@ -130,15 +495,10 @@ def build_disjoint_color_layer_2x(
         sp = np.roll(np.roll(ridge_score, dy, axis=0), dx, axis=1)
         sn = np.roll(np.roll(ridge_score, -dy, axis=0), -dx, axis=1)
         is_grad_ridge |= (ridge_score >= sp) & (ridge_score >= sn) & ((ridge_score > sp) | (ridge_score > sn))
-    cel_fence_2x = (
-        (bnd_2x >= 0.34)
-        & (grad_E >= 0.028)
-        & (~is_sep_ridge_2x)
-        & (~is_open_slit_2x)
-        & (~bright_vein_core)
-        & (is_grad_ridge | is_step_ridge)
-    )
-    sealed_fence_2x = _bridge_diagonal_4conn(sealed_ink_2x | cel_fence_2x, bnd_2x + cnn_ink_sup)
+    # Keep `sealed_fence_2x` strictly to true ink walls (`sealed_ink_2x`); lineless color-to-color
+    # transitions are separated cleanly by the continuous `elev` watershed surface without punching
+    # noisy 1px `cel_fence_2x` dashes/specks into smooth fills.
+    sealed_fence_2x = _bridge_diagonal_4conn(sealed_ink_2x, bnd_2x + cnn_ink_sup)
 
     cel_cnn_2x = np.clip(bnd_2x - 0.70 * ink_edge_2x, 0.0, 1.0)
     dt_from_ink_2x = cv2.distanceTransform((~sealed_fence_2x).astype(np.uint8), cv2.DIST_L2, 5)
@@ -325,15 +685,23 @@ def build_disjoint_color_layer_2x(
         sl = objs_fill[cid - 1]
         if sl is None:
             continue
-        m_sub = fill_labels[sl] == cid
+        m_sub = (fill_labels[sl] == cid) & (~ink_mask_2x[sl])
         if int(m_sub.sum()) < 8:
-            fill_labels[sl][m_sub] = 0
+            fill_labels[sl][fill_labels[sl] == cid] = 0
             continue
+        # Highlight-subtracted flat color sampling (`取色时对高光求差集，扁平化取色`):
+        # For non-highlight regions (median highlight < 0.45), exclude `hi_mask_2x` pixels from sampling
+        # so specular glare never washes out the flat cel base color!
+        hi_sub = hi_cnn_2x[sl]
+        is_hi_block = float(np.median(hi_sub[m_sub])) >= 0.45
+        m_samp = (m_sub & (~hi_mask_2x[sl])) if (not is_hi_block) else m_sub
+        if int(m_samp.sum()) < 8:
+            m_samp = m_sub
         dt_sub = cv2.distanceTransform(m_sub.astype(np.uint8), cv2.DIST_L2, 5)
         dt_ink_sub = dt_from_ink_2x[sl]
         dt_viv_sub = dt_from_vivid_2x[sl]
-        med_dt_vivid[cid] = float(np.median(dt_viv_sub[m_sub]))
-        clean = m_sub & (dt_sub >= 2.2) & (dt_ink_sub >= 4.2)
+        med_dt_vivid[cid] = float(np.median(dt_viv_sub[m_samp]))
+        clean = m_samp & (dt_sub >= 2.2) & (dt_ink_sub >= 4.2)
         if int(clean.sum()) >= 12:
             has_clean_core[cid] = True
             raw_med_c = float(np.hypot(np.median(lab_den_2x[sl][clean, 1]), np.median(lab_den_2x[sl][clean, 2])))
@@ -343,9 +711,9 @@ def build_disjoint_color_layer_2x(
             else:
                 base_comp_labs[cid] = np.median(lab_den_2x[sl][clean], axis=0).astype(np.float32)
         else:
-            pts_l = lab_den_2x[sl][m_sub]
-            pts_d = dt_ink_sub[m_sub]
-            pts_v = np.minimum(dt_viv_sub[m_sub], 10.0)
+            pts_l = lab_den_2x[sl][m_samp]
+            pts_d = dt_ink_sub[m_samp]
+            pts_v = np.minimum(dt_viv_sub[m_samp], 10.0)
             raw_c = float(np.hypot(np.median(pts_l[:, 1]), np.median(pts_l[:, 2])))
             is_bright_thin = float(np.percentile(pts_l[:, 0], 80)) >= 0.68
             purity = pts_d + (2.8 * pts_l[:, 0] if (dark_ink_scene and is_bright_thin) else 0.0) + (0.45 * pts_v if raw_c < 0.105 else 0.0)
@@ -524,51 +892,11 @@ def build_disjoint_color_layer_2x(
             if n_fine < color_floor and len(active_cids) >= color_floor:
                 pal_idx_arr, pal_labs_arr = consolidate_lab_palette_cpp(labs_act, chroma_weight=cw, tol=0.008)
         else:
-            # Stage 2: Hue-preserving area-weighted K-means (boosts chroma sensitivity on bright skin/pastels)
-            l_boost = 1.0 + 0.85 * np.clip((fine_labs[:, 0] - 0.75) / 0.25, 0.0, 1.0)
-            pts = np.column_stack([fine_labs[:, 0], fine_labs[:, 1] * cw * l_boost, fine_labs[:, 2] * cw * l_boost])
-            sqrt_w = np.sqrt(np.maximum(fine_w, 1.0))
-
-            # Farthest-point seeding weighted by sqrt(area), starting from largest region
-            centers_idx = [int(np.argmax(fine_w))]
-            min_d2 = np.sum((pts - pts[centers_idx[0]]) ** 2, axis=1)
-            for _ in range(1, color_cap):
-                score = min_d2 * sqrt_w
-                nxt = int(np.argmax(score))
-                centers_idx.append(nxt)
-                d2_nxt = np.sum((pts - pts[nxt]) ** 2, axis=1)
-                min_d2 = np.minimum(min_d2, d2_nxt)
-            centers = pts[centers_idx].copy()
-            c_labs_orig = fine_labs[centers_idx].copy()
-
-            # 8 iterations of area-weighted K-means with near-white vs tinted separation
-            fine_chroma = np.hypot(fine_labs[:, 1], fine_labs[:, 2])
-            is_tinted = fine_chroma >= 0.008
-            assign = np.zeros(n_fine, dtype=np.int32)
-            for _ in range(8):
-                # (n_fine, k) squared distance
-                d2_mat = (
-                    np.sum(pts ** 2, axis=1, keepdims=True)
-                    + np.sum(centers ** 2, axis=1)[None, :]
-                    - 2.0 * (pts @ centers.T)
-                )
-                # Guard: near-white achromatic centers (L>=0.96, C<0.006) get penalty against tinted regions (e.g. skin/blush)
-                c_chroma = np.hypot(c_labs_orig[:, 1], c_labs_orig[:, 2])
-                c_white = (c_labs_orig[:, 0] >= 0.96) & (c_chroma < 0.006)
-                if np.any(c_white) and np.any(is_tinted):
-                    d2_mat[np.ix_(is_tinted, c_white)] += 0.050
-                assign = np.argmin(d2_mat, axis=1).astype(np.int32)
-                for k_id in range(color_cap):
-                    m_k = assign == k_id
-                    if np.any(m_k):
-                        wk = fine_w[m_k]
-                        w_sum_k = max(float(wk.sum()), 1e-6)
-                        centers[k_id] = np.sum(pts[m_k] * wk[:, None], axis=0) / w_sum_k
-                        c_labs_orig[k_id] = np.sum(fine_labs[m_k] * wk[:, None], axis=0) / w_sum_k
-
-            # Compact unused clusters and map active_cids -> final palette indices
-            used_k, inv_k = np.unique(assign, return_inverse=True)
-            pal_labs_arr = c_labs_orig[used_k].astype(np.float32)
+            # Stage 2: Similarity-first agglomerative quantization (merges huge-area subtle gradients
+            # first by perceptual dE, preserving small vivid distinct accents within `color_cap`)
+            inv_k, pal_labs_arr = _quantize_palette_similarity_first(
+                fine_labs, fine_w, color_cap, cw=cw, tol_sim=0.022, area_gamma=0.20,
+            )
             pal_idx_arr = inv_k[pal_idx_arr].astype(np.int32)
 
         cid_to_pal[active_arr] = pal_idx_arr
@@ -607,6 +935,65 @@ def build_disjoint_color_layer_2x(
     pal_grid = _prune_weak_heatmap_color_seams_2x(
         pal_grid, pal_labs, hm_alpha_2x, grad_band_mask_2x, bg_lab=bg_lab_vec,
         island_mask_2x=island_mask_2x, ridge_h_2x=rb_h_2x, ridge_v_2x=rb_v_2x,
+    )
+
+    # Pass 1 (BEFORE interlocking-finger opening): strictly assimilate small enclosed specks/holes
+    # (< 96 px @ 2x, >= 62% 4-connected perimeter surrounded by one larger block) into their enclosing block
+    # so internal specks never puncture a thin stripe and break containment during morphological opening!
+    k4_enc = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
+    pal_arr_enc = np.asarray(pal_labs, dtype=np.float32) if pal_labs else np.zeros((0, 3), dtype=np.float32)
+    for _ in range(2):
+        cc_enc = sk_label(pal_grid + 1, connectivity=1)
+        cc_enc[pal_grid < 0] = 0
+        n_enc = int(cc_enc.max())
+        if n_enc < 2:
+            break
+        enc_a = np.bincount(cc_enc.ravel(), minlength=n_enc + 1)
+        enc_cids = np.flatnonzero((enc_a >= 1) & (enc_a < 96))
+        enc_cids = enc_cids[enc_cids > 0]
+        if len(enc_cids) == 0:
+            break
+        enc_objs = find_objects(cc_enc)
+        changed_enc = False
+        for cid_e in enc_cids.tolist():
+            sl_e = enc_objs[cid_e - 1]
+            if sl_e is None:
+                continue
+            y0, y1 = max(0, sl_e[0].start - 1), min(h2, sl_e[0].stop + 1)
+            x0, x1 = max(0, sl_e[1].start - 1), min(w2, sl_e[1].stop + 1)
+            m_e = cc_enc[y0:y1, x0:x1] == cid_e
+            if not np.any(m_e):
+                continue
+            if np.any(island_mask_2x[y0:y1, x0:x1][m_e]) and int(enc_a[cid_e]) >= 32:
+                continue
+            rim_e = (cv2.dilate(m_e.astype(np.uint8), k4_enc) > 0) & (~m_e)
+            rv_e = cc_enc[y0:y1, x0:x1][rim_e]
+            rv_fg = rv_e[(rv_e > 0) & (rv_e != cid_e)]
+            if len(rv_fg) == 0:
+                continue
+            u_nb, c_nb = np.unique(rv_fg, return_counts=True)
+            tot_c = int(c_nb.sum())
+            top_i = int(np.argmax(c_nb))
+            top_c, top_cnt = int(u_nb[top_i]), int(c_nb[top_i])
+            if int(enc_a[top_c]) >= max(96, 2 * int(enc_a[cid_e])) and top_cnt >= 0.62 * float(tot_c):
+                nb_m = cc_enc[y0:y1, x0:x1] == top_c
+                if np.any(nb_m):
+                    pid_e = int(pal_grid[y0:y1, x0:x1][m_e][0])
+                    nb_pid = int(pal_grid[y0:y1, x0:x1][nb_m][0])
+                    de_v = (
+                        float(oklab_dist_w(pal_arr_enc[pid_e : pid_e + 1], pal_arr_enc[nb_pid : nb_pid + 1], chroma_weight=2.0)[0])
+                        if (0 <= pid_e < len(pal_arr_enc) and 0 <= nb_pid < len(pal_arr_enc))
+                        else 0.0
+                    )
+                    if de_v <= 0.34 or int(enc_a[cid_e]) < 64:
+                        pal_grid[y0:y1, x0:x1][m_e] = nb_pid
+                        changed_enc = True
+        if not changed_enc:
+            break
+
+    pal_grid = _prune_interlocking_fingers_2x(
+        pal_grid, pal_labs, v4.corner, island_mask_2x,
+        open_radius_2x=3, min_finger_diag_2x=8.0, min_core_area_2x=120, n_passes=3,
     )
 
     # Remove only isolated 1-px 4-neighbor spikes without eroding 1-2 px thin color filaments
@@ -656,6 +1043,92 @@ def build_disjoint_color_layer_2x(
                 pal_grid[drop_iso] = -1
         else:
             pal_grid[tiny_m] = -1
+
+    # Color-partition small-block gate: merge small stray boundary blocks/slivers (< 96 px @ 2x,
+    # i.e. < 24 px^2 @ 1x) directly into their closest-color adjacent larger foreground block.
+    for _ in range(2):
+        cc_sm = sk_label(pal_grid + 1, connectivity=1)
+        cc_sm[pal_grid < 0] = 0
+        n_sm = int(cc_sm.max())
+        if n_sm < 2:
+            break
+        sm_a = np.bincount(cc_sm.ravel(), minlength=n_sm + 1)
+        sm_cids = np.flatnonzero((sm_a >= 1) & (sm_a < 96))
+        sm_cids = sm_cids[sm_cids > 0]
+        if len(sm_cids) == 0:
+            break
+        sm_objs = find_objects(cc_sm)
+        k4_sm = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
+        pal_arr = np.asarray(pal_labs, dtype=np.float32) if pal_labs else np.zeros((0, 3), dtype=np.float32)
+        changed_sm = False
+        for cid_s in sm_cids.tolist():
+            sl_s = sm_objs[cid_s - 1]
+            if sl_s is None:
+                continue
+            y0 = max(0, sl_s[0].start - 1)
+            y1 = min(h2, sl_s[0].stop + 1)
+            x0 = max(0, sl_s[1].start - 1)
+            x1 = min(w2, sl_s[1].stop + 1)
+            m_s = cc_sm[y0:y1, x0:x1] == cid_s
+            if not np.any(m_s):
+                continue
+            if np.any(island_mask_2x[y0:y1, x0:x1][m_s]) and int(sm_a[cid_s]) >= 32:
+                continue
+            # Use 4-connected rim to measure exact topological enclosure / shared boundary length
+            dil_s = cv2.dilate(m_s.astype(np.uint8), k4_sm) > 0
+            rim_s = dil_s & (~m_s)
+            rim_vals = cc_sm[y0:y1, x0:x1][rim_s]
+            rim_fg = rim_vals[(rim_vals > 0) & (rim_vals != cid_s)]
+            if len(rim_fg) == 0:
+                continue
+            uniq_nb, cnt_nb = np.unique(rim_fg, return_counts=True)
+            tot_contact = int(cnt_nb.sum())
+            # Filter to strictly larger adjacent foreground blocks
+            cand_nbs = [
+                (int(c), int(cnt))
+                for c, cnt in zip(uniq_nb.tolist(), cnt_nb.tolist())
+                if int(sm_a[c]) >= max(96, 2 * int(sm_a[cid_s]))
+            ]
+            if not cand_nbs:
+                continue
+            pid_s = int(pal_grid[y0:y1, x0:x1][m_s][0])
+            # Topological enclosure rule: if one neighbor surrounds >= 62% of the small block's perimeter,
+            # ALWAYS assimilate into the enclosing block (never break containment to merge with an exterior color).
+            top_c, top_cnt = max(cand_nbs, key=lambda x: x[1])
+            if top_cnt >= 0.62 * float(tot_contact):
+                nb_m = cc_sm[y0:y1, x0:x1] == top_c
+                if np.any(nb_m):
+                    best_pid = int(pal_grid[y0:y1, x0:x1][nb_m][0])
+                    if 0 <= pid_s < len(pal_arr) and 0 <= best_pid < len(pal_arr):
+                        best_de = float(oklab_dist_w(pal_arr[pid_s : pid_s + 1], pal_arr[best_pid : best_pid + 1], chroma_weight=2.0)[0])
+                    else:
+                        best_de = 0.0
+                    if best_de <= 0.34 or int(sm_a[cid_s]) < 64:
+                        pal_grid[y0:y1, x0:x1][m_s] = best_pid
+                        changed_sm = True
+                continue
+            # Otherwise pick among neighbors with substantial shared boundary (>= 25% of perimeter) by OKLab distance
+            best_pid = -1
+            best_de = 1e9
+            for nbc, cnt in cand_nbs:
+                if cnt < 0.25 * float(tot_contact):
+                    continue
+                nb_m = cc_sm[y0:y1, x0:x1] == nbc
+                if not np.any(nb_m):
+                    continue
+                nb_pid = int(pal_grid[y0:y1, x0:x1][nb_m][0])
+                if 0 <= pid_s < len(pal_arr) and 0 <= nb_pid < len(pal_arr):
+                    de_v = float(oklab_dist_w(pal_arr[pid_s : pid_s + 1], pal_arr[nb_pid : nb_pid + 1], chroma_weight=2.0)[0])
+                else:
+                    de_v = 0.0
+                if de_v < best_de:
+                    best_de = de_v
+                    best_pid = nb_pid
+            if best_pid >= 0 and (best_de <= 0.24 or int(sm_a[cid_s]) < 48):
+                pal_grid[y0:y1, x0:x1][m_s] = best_pid
+                changed_sm = True
+        if not changed_sm:
+            break
 
     pal_grid = _extend_bevel_seams_into_acute_tips_2x(
         pal_grid, pal_labs, ink_mask_2x, hm_alpha_2x=hm_alpha_2x, lab_den_2x=lab_den_2x,

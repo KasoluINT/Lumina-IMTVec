@@ -604,6 +604,119 @@ def _fit_shared_open_chain(
         is_closed=False, is_ink_layer=False, touches_bg=touches_bg,
         rf_luma=rf_luma, lf_luma=lf_luma, head_ink_valid=head_ink_valid,
     )
+    # Pure trajectory-direction double-corner & parallel-offset oscillation smoother (Python parity)
+    try:
+        osc_span = max(0.0, min(30.0, float(os.environ.get("LBVEC_OSC_SPAN_PX", "10.0"))))
+    except ValueError:
+        osc_span = 10.0
+    osc_burst_cap = max(osc_span * 2.4, osc_span + 4.0)
+    osc_par_cap = max(osc_span * 2.8, osc_span + 6.0)
+    n_op = len(uni_proj)
+    step_op = arc / float(max(n_op - 1, 1))
+    if osc_span > 0.05 and n_op >= 16 and arc >= 12.0:
+        arm_op = 5
+        d_prev = uni_proj[arm_op : n_op - arm_op] - uni_proj[: n_op - 2 * arm_op]
+        d_next = uni_proj[2 * arm_op :] - uni_proj[arm_op : n_op - arm_op]
+        va_n = d_prev / np.maximum(np.hypot(d_prev[:, 0], d_prev[:, 1])[:, None], 1e-9)
+        vb_n = d_next / np.maximum(np.hypot(d_next[:, 0], d_next[:, 1])[:, None], 1e-9)
+        t_deg = np.zeros(n_op, dtype=np.float64)
+        t_sgn = np.zeros(n_op, dtype=np.float64)
+        t_deg[arm_op : n_op - arm_op] = np.degrees(np.arccos(np.clip(np.sum(va_n * vb_n, axis=1), -1.0, 1.0)))
+        t_sgn[arm_op : n_op - arm_op] = np.sign(va_n[:, 0] * vb_n[:, 1] - va_n[:, 1] * vb_n[:, 0])
+        bends_raw = [
+            i for i in range(arm_op, n_op - arm_op)
+            if t_deg[i] >= 26.0 and t_deg[i] >= float(np.max(t_deg[max(arm_op, i - 3) : min(n_op - arm_op, i + 4)]))
+        ]
+        bends_raw.extend(c for c in corners if arm_op <= c < n_op - arm_op)
+        bends_raw.extend(g for g in g1_pts if arm_op <= g < n_op - arm_op)
+        bends_raw.sort()
+        ubends: list[int] = []
+        for b in bends_raw:
+            if not ubends or b - ubends[-1] > 2:
+                ubends.append(b)
+        if len(ubends) >= 2:
+            drop_op = np.zeros(n_op, dtype=bool)
+            k_b = 0
+            m_b = len(ubends)
+            while k_b + 1 < m_b:
+                ia, ib = ubends[k_b], ubends[k_b + 1]
+                sp_px = float(ib - ia) * step_op
+                did_smooth = False
+                if sp_px <= osc_span:
+                    end_k = k_b + 1
+                    has_flip = (t_sgn[ia] * t_sgn[ib]) < 0.0
+                    while (
+                        end_k + 1 < m_b
+                        and float(ubends[end_k + 1] - ubends[end_k]) * step_op <= osc_span
+                        and float(ubends[end_k + 1] - ia) * step_op <= osc_burst_cap
+                    ):
+                        if (t_sgn[ubends[end_k]] * t_sgn[ubends[end_k + 1]]) < 0.0:
+                            has_flip = True
+                        end_k += 1
+                    ib = ubends[end_k]
+                    burst_px = float(ib - ia) * step_op
+                    if has_flip:
+                        s_i, e_i = max(1, ia - 4), min(n_op - 2, ib + 4)
+                        v_in = unit(uni_proj[s_i] - uni_proj[max(0, s_i - max(2, min(10, s_i)))])
+                        v_out = unit(uni_proj[min(n_op - 1, e_i + max(2, min(10, (n_op - 1) - e_i)))] - uni_proj[e_i])
+                        ch_dir = unit(uni_proj[e_i] - uni_proj[s_i])
+                        d_rel_b = uni_proj[s_i : e_i + 1] - uni_proj[s_i]
+                        max_p_b = float(np.max(np.abs(d_rel_b[:, 0] * (-ch_dir[1]) + d_rel_b[:, 1] * ch_dir[0])))
+                        if float(np.dot(v_in, v_out)) >= 0.35 and max_p_b <= 2.2:
+                            drop_op[s_i : e_i + 1] = True
+                            p0_h, p1_h = uni_proj[s_i].copy(), uni_proj[e_i].copy()
+                            hl = max(0.5, float(np.hypot(*(p1_h - p0_h))) * 0.35)
+                            u_h = np.linspace(0.0, 1.0, e_i - s_i + 1)[1:-1, None]
+                            u2, u3 = u_h * u_h, u_h * u_h * u_h
+                            uni_proj[s_i + 1 : e_i] = (
+                                (2 * u3 - 3 * u2 + 1) * p0_h + (u3 - 2 * u2 + u_h) * (hl * v_in)
+                                + (-2 * u3 + 3 * u2) * p1_h + (u3 - u2) * (hl * v_out)
+                            )
+                            locked[s_i + 1 : e_i] = False
+                            k_b = end_k + 1
+                            did_smooth = True
+                    if (not did_smooth) and burst_px <= osc_span:
+                        s_i, e_i = max(1, ia - 3), min(n_op - 2, ib + 3)
+                        if e_i - s_i >= 4:
+                            drop_op[ia : ib + 1] = True
+                            locked[ia : ib + 1] = False
+                            for _it in range(3):
+                                for w_t in (0.30, -0.30):
+                                    sub = uni_proj[s_i : e_i + 1].copy()
+                                    avg = 0.5 * (sub[:-2] + sub[2:])
+                                    upd = sub[1:-1] + w_t * (avg - sub[1:-1])
+                                    keep_f = on_frame[s_i + 1 : e_i]
+                                    uni_proj[s_i + 1 : e_i] = np.where(keep_f[:, None], sub[1:-1], upd)
+                            k_b = end_k + 1
+                            did_smooth = True
+                if (not did_smooth) and sp_px <= osc_par_cap and (t_sgn[ia] * t_sgn[ib]) < 0.0:
+                    s_i, e_i = max(1, ia - 3), min(n_op - 2, ib + 3)
+                    if float(s_i) * step_op >= 3.0 and float((n_op - 1) - e_i) * step_op >= 3.0:
+                        ka_o, kb_o = min(12, max(4, s_i)), min(12, max(4, (n_op - 1) - e_i))
+                        v_in = unit(uni_proj[s_i] - uni_proj[s_i - ka_o])
+                        v_out = unit(uni_proj[e_i + kb_o] - uni_proj[e_i])
+                        if float(np.dot(v_in, v_out)) >= 0.45:
+                            v_avg = unit(v_in + v_out)
+                            d_rel = uni_proj[ia : ib + 1] - uni_proj[s_i]
+                            max_perp = float(np.max(np.abs(d_rel[:, 0] * (-v_avg[1]) + d_rel[:, 1] * v_avg[0])))
+                            if max_perp <= 2.2:
+                                drop_op[s_i : e_i + 1] = True
+                                p0_h, p1_h = uni_proj[s_i].copy(), uni_proj[e_i].copy()
+                                hl = max(0.5, float(np.hypot(*(p1_h - p0_h))) * 0.35)
+                                u_h = np.linspace(0.0, 1.0, e_i - s_i + 1)[1:-1, None]
+                                u2, u3 = u_h * u_h, u_h * u_h * u_h
+                                uni_proj[s_i + 1 : e_i] = (
+                                    (2 * u3 - 3 * u2 + 1) * p0_h + (u3 - 2 * u2 + u_h) * (hl * v_in)
+                                    + (-2 * u3 + 3 * u2) * p1_h + (u3 - u2) * (hl * v_out)
+                                )
+                                locked[s_i + 1 : e_i] = False
+                                k_b += 2
+                                did_smooth = True
+                if not did_smooth:
+                    k_b += 1
+            corners = [c for c in corners if not drop_op[c]]
+            g1_pts = [g for g in g1_pts if not drop_op[g]]
+            locked[1 : n_op - 1] &= ~drop_op[1 : n_op - 1]
     faired = _taubin_fair_open(uni_proj, locked, iters=4)
     faired[0] = p_start
     faired[-1] = p_end
