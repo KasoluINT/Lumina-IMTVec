@@ -378,11 +378,18 @@ def _underfill_ink_along_heatmap_walls_2x(
                 best_k = out[cy, cx].copy()
                 best_d = d_cur[bad] - 0.03
                 h2_u, w2_u = out.shape
-                for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)):
+                for dy, dx in (
+                    (-1, 0), (1, 0), (0, -1), (0, 1),
+                    (-1, -1), (-1, 1), (1, -1), (1, 1),
+                    (-2, -1), (-2, 1), (2, -1), (2, 1),
+                    (-1, -2), (1, -2), (-1, 2), (1, 2),
+                ):
                     blocked = np.zeros(len(cy), dtype=bool)
+                    step_norm = math.hypot(dy, dx)
                     for step in (2, 4, 6, 9, 13):
-                        ry = np.clip(cy + dy * step, 0, h2_u - 1)
-                        rx = np.clip(cx + dx * step, 0, w2_u - 1)
+                        s_i = max(1, int(round(step / step_norm)))
+                        ry = np.clip(cy + dy * s_i, 0, h2_u - 1)
+                        rx = np.clip(cx + dx * s_i, 0, w2_u - 1)
                         blocked |= ink_mask_2x[ry, rx]
                         hit = (~blocked) & valid_fg[ry, rx]
                         if not np.any(hit):
@@ -398,22 +405,39 @@ def _underfill_ink_along_heatmap_walls_2x(
                 changed = best_k != out[cy, cx]
                 out[cy[changed], cx[changed]] = best_k[changed]
 
-    dt_actual_ink = distance_transform_edt(ink_mask_2x)
-    deep_hollow = (~has_known_2x) & ink_mask_2x & (dt_actual_ink > 1.05)
+    # Cover ALL unfilled ink-slot pixels (including the 1-px rim where Voronoi can otherwise
+    # pull bright background/hair into a dark eyelash tip as a white needle).
+    deep_hollow = (~has_known_2x) & ink_mask_2x
     if not np.any(deep_hollow):
         return out
 
+    # Rank foreground palette indices by ascending lightness (darker adjacent color wins over bright white)
+    # and place background (`-1`) strictly below all foreground colors so ink slots never flood with white/bg.
     BIG_PRIO = np.uint16(65535)
-    prio = np.where(deep_hollow, BIG_PRIO, (out + 1).astype(np.uint16))
-    k_loc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (29, 29))
+    BG_PRIO = np.uint16(65534)
+    if pal_labs is not None and len(pal_labs) > 0:
+        l_order = np.argsort(np.array([float(lv[0]) for lv in pal_labs], dtype=np.float32), kind="mergesort")
+        pal_to_rank = np.empty(len(pal_labs), dtype=np.uint16)
+        pal_to_rank[l_order] = np.arange(len(pal_labs), dtype=np.uint16)
+        rank_to_pal = l_order.astype(np.int32)
+        prio = np.where(deep_hollow, BIG_PRIO, np.where(out >= 0, pal_to_rank[np.maximum(out, 0)], BG_PRIO))
+    else:
+        rank_to_pal = None
+        prio = np.where(deep_hollow, BIG_PRIO, np.where(out >= 0, out.astype(np.uint16), BG_PRIO))
+
+    k_loc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
     min_prio = cv2.erode(prio, k_loc)
     still_unset = deep_hollow & (min_prio == BIG_PRIO)
     if np.any(still_unset):
         min_prio2 = cv2.erode(min_prio, k_loc)
         min_prio = np.where(still_unset, min_prio2, min_prio)
 
-    valid_upd = deep_hollow & (min_prio < BIG_PRIO)
-    out[valid_upd] = min_prio[valid_upd].astype(np.int32) - 1
+    valid_fg_upd = deep_hollow & (min_prio < BG_PRIO)
+    if np.any(valid_fg_upd):
+        if rank_to_pal is not None:
+            out[valid_fg_upd] = rank_to_pal[min_prio[valid_fg_upd]]
+        else:
+            out[valid_fg_upd] = min_prio[valid_fg_upd].astype(np.int32)
     return out
 
 

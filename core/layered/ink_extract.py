@@ -358,14 +358,94 @@ def _partition_ink_ribbons_by_color_2x(
         for ch in range(3)
     ], axis=1).astype(np.float32)
 
-    comp = _union_find_merge_2x(
-        comp, c_lab, ink_mask_2x,
-        dE_always=0.28,
-        area_sm=900, dE_sm=0.32,
-        area_tiny=260, dE_tiny=0.40,
-        min_tiny_abs=12,
-        chroma_weight=2.0,
-    )
+    # Root-color-guarded union-find merge for ink ribbons:
+    # 1) Merge real branches (>= 12 px) using LIVE weighted root colors so tiny junction
+    #    pixels cannot act as stepping stones chaining vivid colored strokes into black ink.
+    # 2) Attach remaining tiny (< 12 px) junction slivers to their single closest-color neighbor.
+    areas_c = np.bincount(comp.ravel(), minlength=n_c).astype(np.int64)
+    pairs_c: list[np.ndarray] = []
+    for ca_s, cb_s in ((comp[:, :-1], comp[:, 1:]), (comp[:-1, :], comp[1:, :])):
+        df_s = (ca_s != cb_s) & (ca_s > 0) & (cb_s > 0)
+        if np.any(df_s):
+            ua = np.minimum(ca_s[df_s], cb_s[df_s]).astype(np.int64)
+            ub = np.maximum(ca_s[df_s], cb_s[df_s]).astype(np.int64)
+            pairs_c.append((ua << 32) | ub)
+    if pairs_c:
+        edges_c = np.unique(np.concatenate(pairs_c))
+        ea_c = (edges_c >> 32).astype(np.int32)
+        eb_c = (edges_c & 0xFFFFFFFF).astype(np.int32)
+        de_init = oklab_dist_w(c_lab[ea_c], c_lab[eb_c], chroma_weight=2.0)
+
+        parent_c = np.arange(n_c, dtype=np.int32)
+        area_cur = areas_c.copy()
+        w_cur = np.maximum(w_sum.astype(np.float64), 1e-6)
+        lab_cur = c_lab.astype(np.float64).copy()
+
+        def _find_c(x: int) -> int:
+            while parent_c[x] != x:
+                parent_c[x] = parent_c[parent_c[x]]
+                x = int(parent_c[x])
+            return x
+
+        def _unite_c(ru: int, rv: int) -> None:
+            if area_cur[ru] < area_cur[rv]:
+                ru, rv = rv, ru
+            wt = w_cur[ru] + w_cur[rv]
+            lab_cur[ru] = (w_cur[ru] * lab_cur[ru] + w_cur[rv] * lab_cur[rv]) / wt
+            w_cur[ru] = wt
+            area_cur[ru] += area_cur[rv]
+            parent_c[rv] = ru
+
+        min_tiny_abs = 12
+        for idx in np.argsort(de_init):
+            ru = _find_c(int(ea_c[idx]))
+            rv = _find_c(int(eb_c[idx]))
+            if ru == rv:
+                continue
+            min_a = min(int(area_cur[ru]), int(area_cur[rv]))
+            if min_a < min_tiny_abs:
+                continue
+            lu, au, bu = float(lab_cur[ru, 0]), float(lab_cur[ru, 1]), float(lab_cur[ru, 2])
+            lv_, av, bv = float(lab_cur[rv, 0]), float(lab_cur[rv, 1]), float(lab_cur[rv, 2])
+            d_ab = math.hypot(au - av, bu - bv)
+            de_root = math.hypot(lu - lv_, 2.0 * d_ab)
+            ch_u = math.hypot(au, bu)
+            ch_v = math.hypot(av, bv)
+            # Never merge a vivid chromatic ribbon into a dark/neutral ink network
+            if max(ch_u, ch_v) >= 0.085 and min(ch_u, ch_v) < 0.055 and (abs(lu - lv_) >= 0.16 or d_ab >= 0.085):
+                continue
+            if (
+                (de_root < 0.22 and d_ab < 0.095)
+                or (min_a < 900 and de_root < 0.28 and d_ab < 0.105)
+                or (min_a < 260 and de_root < 0.36 and d_ab < 0.12)
+            ):
+                _unite_c(ru, rv)
+
+        # Pass 2: attach tiny (< 12 px) junction slivers to their single closest-color neighbor root
+        tiny_best: dict[int, tuple[float, int]] = {}
+        for u_raw, v_raw in zip(ea_c.tolist(), eb_c.tolist()):
+            ru = _find_c(u_raw)
+            rv = _find_c(v_raw)
+            if ru == rv:
+                continue
+            lu, au, bu = float(lab_cur[ru, 0]), float(lab_cur[ru, 1]), float(lab_cur[ru, 2])
+            lv_, av, bv = float(lab_cur[rv, 0]), float(lab_cur[rv, 1]), float(lab_cur[rv, 2])
+            de_root = math.hypot(lu - lv_, 2.0 * math.hypot(au - av, bu - bv))
+            if area_cur[ru] < min_tiny_abs and area_cur[rv] >= min_tiny_abs:
+                prev = tiny_best.get(ru)
+                if prev is None or de_root < prev[0]:
+                    tiny_best[ru] = (de_root, rv)
+            elif area_cur[rv] < min_tiny_abs and area_cur[ru] >= min_tiny_abs:
+                prev = tiny_best.get(rv)
+                if prev is None or de_root < prev[0]:
+                    tiny_best[rv] = (de_root, ru)
+        for tiny_r, (_, target_r) in tiny_best.items():
+            rt = _find_c(target_r)
+            if tiny_r != rt:
+                parent_c[tiny_r] = rt
+
+        lut_c = np.array([_find_c(k) for k in range(n_c)], dtype=np.int32)
+        comp = np.where(ink_mask_2x, lut_c[comp], 0)
     # Reconnect 4-adjacent low-chroma monochrome fragments separated only by AA tapering `dL` across junctions
     n_c2 = int(comp.max()) + 1
     if n_c2 > 2:
@@ -448,7 +528,18 @@ def _partition_ink_ribbons_by_color_2x(
         lab_pts = lab_2x[y0:y1, x0:x1][core]
         med_l = float(np.median(lab_pts[:, 0]))
         ord_l = np.argsort(lab_pts[:, 0], kind="mergesort")
-        if sur_l <= 0.36 and med_l > sur_l + 0.12:
+        ch_pts = np.hypot(lab_pts[:, 1], lab_pts[:, 2])
+        med_ch = float(np.median(ch_pts))
+        p75_ch = float(np.percentile(ch_pts, 75))
+        if med_ch >= 0.055 or p75_ch >= 0.080:
+            # Chromatic ink stroke: extract its most prominent/salient core color
+            # (top 40% highest-chroma core pixels) rather than forcing it to global black.
+            ord_ch = np.argsort(ch_pts, kind="mergesort")
+            lo_ch = min(len(ord_ch) - 1, int(0.60 * len(ord_ch)))
+            ink_rgbs[cid] = np.clip(
+                np.rint(np.median(rgb_pts[ord_ch[lo_ch:]].astype(np.float64), axis=0)), 0, 255
+            ).astype(np.uint8)
+        elif sur_l <= 0.36 and med_l > sur_l + 0.12:
             lo_k = int(0.68 * len(ord_l))
             tr_rgb = np.clip(np.rint(np.mean(rgb_pts[ord_l[lo_k:]].astype(np.float64), axis=0)), 0, 255).astype(np.uint8)
             ink_rgbs[cid] = recover_source_ink_colour(tr_rgb, sur_rgb, ink_anchor_rgb, ink_anchor_lin, ink_anchor_lab, lab_pts)
@@ -1189,6 +1280,33 @@ def build_continuous_ink_layer_2x(
             )
             keep_sk[0] = False
             skel = keep_sk[sk_cc]
+
+        # Filter out overly wide strokes/color bands so they are vectorized cleanly as
+        # exact-width color blocks instead of being thinned into center-ridge ink lines.
+        if np.any(skel):
+            sk_u8_w = skel.astype(np.uint8)
+            sk_deg_w = cv2.filter2D(sk_u8_w, -1, np.ones((3, 3), np.uint8), borderType=cv2.BORDER_CONSTANT) - sk_u8_w
+            br_cc_w = sk_label(skel & (sk_deg_w < 3), connectivity=2)
+            n_br_w = int(br_cc_w.max())
+            if n_br_w > 0:
+                v4_w1x = 2.0 * ink_hw_2x
+                br_a_w = np.bincount(br_cc_w.ravel(), minlength=n_br_w + 1)
+                br_w_w = np.bincount(br_cc_w.ravel(), weights=v4_w1x.ravel(), minlength=n_br_w + 1) / np.maximum(br_a_w, 1)
+                br_l_w = np.bincount(br_cc_w.ravel(), weights=l_2x.ravel(), minlength=n_br_w + 1) / np.maximum(br_a_w, 1)
+                br_ch_w = np.bincount(br_cc_w.ravel(), weights=chroma_2x.ravel(), minlength=n_br_w + 1) / np.maximum(br_a_w, 1)
+                is_bright_col = (br_ch_w >= 0.085) & (br_l_w >= 0.42)
+                drop_br = (is_bright_col & (br_w_w >= 0.90 * w_max_px)) | (br_w_w >= 2.0 * w_max_px)
+                drop_br[0] = False
+                if np.any(drop_br):
+                    skel = skel & (~drop_br[br_cc_w])
+                    # Prune orphaned junction dots / tiny stubs (< 10 px) left behind by dropped wide branches
+                    sk_cc_post = sk_label(skel, connectivity=2)
+                    n_post = int(sk_cc_post.max())
+                    if n_post > 0:
+                        post_a = np.bincount(sk_cc_post.ravel(), minlength=n_post + 1)
+                        keep_post = post_a >= 10
+                        keep_post[0] = False
+                        skel = keep_post[sk_cc_post]
 
         # 1D skeleton gap healing BEFORE smooth adaptive width expansion
         skel, n_healed_gaps = _heal_1d_skeleton_gaps_2x(

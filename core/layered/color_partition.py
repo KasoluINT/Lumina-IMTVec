@@ -178,6 +178,82 @@ def _quantize_palette_similarity_first(
     return inv_k.astype(np.int32), final_labs
 
 
+def _assimilate_enclosed_specks_2x(
+    pal_grid: np.ndarray,
+    pal_labs: list[np.ndarray],
+    island_mask_2x: np.ndarray,
+    *,
+    max_area_2x: int = 96,
+    max_enclosed_speck_2x: int = 64,
+    n_passes: int = 2,
+) -> np.ndarray:
+    """Assimilate small enclosed specks/holes into their surrounding larger foreground block.
+    Called after each Stage 7-8 geometry pass so newly created specks never persist into Stage 9-10."""
+    h2, w2 = pal_grid.shape
+    out = pal_grid
+    k4_enc = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
+    pal_arr_enc = np.asarray(pal_labs, dtype=np.float32) if pal_labs else np.zeros((0, 3), dtype=np.float32)
+    for _ in range(n_passes):
+        cc_enc = sk_label(out + 1, connectivity=1)
+        cc_enc[out < 0] = 0
+        n_enc = int(cc_enc.max())
+        if n_enc < 2:
+            break
+        enc_a = np.bincount(cc_enc.ravel(), minlength=n_enc + 1)
+        enc_cids = np.flatnonzero((enc_a >= 1) & (enc_a < max_area_2x))
+        enc_cids = enc_cids[enc_cids > 0]
+        if len(enc_cids) == 0:
+            break
+        enc_objs = find_objects(cc_enc)
+        changed_enc = False
+        for cid_e in enc_cids.tolist():
+            sl_e = enc_objs[cid_e - 1]
+            if sl_e is None:
+                continue
+            y0, y1 = max(0, sl_e[0].start - 1), min(h2, sl_e[0].stop + 1)
+            x0, x1 = max(0, sl_e[1].start - 1), min(w2, sl_e[1].stop + 1)
+            m_e = cc_enc[y0:y1, x0:x1] == cid_e
+            if not np.any(m_e):
+                continue
+            rim_e = (cv2.dilate(m_e.astype(np.uint8), k4_enc) > 0) & (~m_e)
+            rv_e = cc_enc[y0:y1, x0:x1][rim_e]
+            rv_fg = rv_e[(rv_e > 0) & (rv_e != cid_e)]
+            if len(rv_fg) == 0:
+                continue
+            u_nb, c_nb = np.unique(rv_fg, return_counts=True)
+            tot_c = int(c_nb.sum())
+            top_i = int(np.argmax(c_nb))
+            top_c, top_cnt = int(u_nb[top_i]), int(c_nb[top_i])
+            if int(enc_a[top_c]) < max(max_area_2x, 2 * int(enc_a[cid_e])):
+                continue
+            nb_m = cc_enc[y0:y1, x0:x1] == top_c
+            if not np.any(nb_m):
+                continue
+            pid_e = int(out[y0:y1, x0:x1][m_e][0])
+            nb_pid = int(out[y0:y1, x0:x1][nb_m][0])
+            l_e = float(pal_arr_enc[pid_e, 0]) if 0 <= pid_e < len(pal_arr_enc) else 0.5
+            # Fully enclosed internal speck (>= 92% perimeter surrounded by one larger block,
+            # not a pure white specular highlight): always assimilate so stray dots inside dark masses vanish.
+            if top_cnt >= 0.92 * float(tot_c) and int(enc_a[cid_e]) < max_enclosed_speck_2x and l_e < 0.88:
+                out[y0:y1, x0:x1][m_e] = nb_pid
+                changed_enc = True
+                continue
+            if np.any(island_mask_2x[y0:y1, x0:x1][m_e]) and int(enc_a[cid_e]) >= 32:
+                continue
+            if top_cnt >= 0.62 * float(tot_c):
+                de_v = (
+                    float(oklab_dist_w(pal_arr_enc[pid_e : pid_e + 1], pal_arr_enc[nb_pid : nb_pid + 1], chroma_weight=2.0)[0])
+                    if (0 <= pid_e < len(pal_arr_enc) and 0 <= nb_pid < len(pal_arr_enc))
+                    else 0.0
+                )
+                if de_v <= 0.30 or int(enc_a[cid_e]) < 20:
+                    out[y0:y1, x0:x1][m_e] = nb_pid
+                    changed_enc = True
+        if not changed_enc:
+            break
+    return out
+
+
 def _prune_interlocking_fingers_2x(
     pal_grid: np.ndarray,
     pal_labs: list[np.ndarray],
@@ -263,7 +339,24 @@ def _prune_interlocking_fingers_2x(
                     continue
                 other_fg = rim_vals[(rim_vals >= 0) & (rim_vals != pid)]
                 if len(other_fg) >= 0.50 * len(rim_vals):
-                    to_reassign[gy0:gy1, gx0:gx1][fm] = True
+                    # Only prune true dead-end interlocking fingers protruding into ONE neighbor color.
+                    # Never chop through a thin closed ring / ribbon wall separating two distinct colors,
+                    # and never blunt high-contrast real silhouette spikes (e.g. black eyelash/hair tips on light skin)!
+                    other_u, other_cnts = np.unique(other_fg, return_counts=True)
+                    top_idx = int(np.argmax(other_cnts))
+                    if int(other_cnts[top_idx]) >= 0.85 * len(other_fg):
+                        dom_nb = int(other_u[top_idx])
+                        if 0 <= pid < len(pal_labs) and 0 <= dom_nb < len(pal_labs):
+                            de_nb = float(
+                                oklab_dist_w(
+                                    np.asarray(pal_labs[pid], dtype=np.float32)[None, :],
+                                    np.asarray(pal_labs[dom_nb], dtype=np.float32)[None, :],
+                                    chroma_weight=2.0,
+                                )[0]
+                            )
+                            if de_nb >= 0.35:
+                                continue
+                        to_reassign[gy0:gy1, gx0:gx1][fm] = True
 
         if not np.any(to_reassign):
             break
@@ -932,69 +1025,22 @@ def build_disjoint_color_layer_2x(
             isl_lut[icid] = True
     island_mask_2x = isl_lut[filled_canvas]
 
+    # Run speck assimilation right after Stage 7 underfill
+    pal_grid = _assimilate_enclosed_specks_2x(pal_grid, pal_labs, island_mask_2x)
+
     pal_grid = _prune_weak_heatmap_color_seams_2x(
         pal_grid, pal_labs, hm_alpha_2x, grad_band_mask_2x, bg_lab=bg_lab_vec,
         island_mask_2x=island_mask_2x, ridge_h_2x=rb_h_2x, ridge_v_2x=rb_v_2x,
     )
 
-    # Pass 1 (BEFORE interlocking-finger opening): strictly assimilate small enclosed specks/holes
-    # (< 96 px @ 2x, >= 62% 4-connected perimeter surrounded by one larger block) into their enclosing block
-    # so internal specks never puncture a thin stripe and break containment during morphological opening!
-    k4_enc = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
-    pal_arr_enc = np.asarray(pal_labs, dtype=np.float32) if pal_labs else np.zeros((0, 3), dtype=np.float32)
-    for _ in range(2):
-        cc_enc = sk_label(pal_grid + 1, connectivity=1)
-        cc_enc[pal_grid < 0] = 0
-        n_enc = int(cc_enc.max())
-        if n_enc < 2:
-            break
-        enc_a = np.bincount(cc_enc.ravel(), minlength=n_enc + 1)
-        enc_cids = np.flatnonzero((enc_a >= 1) & (enc_a < 96))
-        enc_cids = enc_cids[enc_cids > 0]
-        if len(enc_cids) == 0:
-            break
-        enc_objs = find_objects(cc_enc)
-        changed_enc = False
-        for cid_e in enc_cids.tolist():
-            sl_e = enc_objs[cid_e - 1]
-            if sl_e is None:
-                continue
-            y0, y1 = max(0, sl_e[0].start - 1), min(h2, sl_e[0].stop + 1)
-            x0, x1 = max(0, sl_e[1].start - 1), min(w2, sl_e[1].stop + 1)
-            m_e = cc_enc[y0:y1, x0:x1] == cid_e
-            if not np.any(m_e):
-                continue
-            if np.any(island_mask_2x[y0:y1, x0:x1][m_e]) and int(enc_a[cid_e]) >= 32:
-                continue
-            rim_e = (cv2.dilate(m_e.astype(np.uint8), k4_enc) > 0) & (~m_e)
-            rv_e = cc_enc[y0:y1, x0:x1][rim_e]
-            rv_fg = rv_e[(rv_e > 0) & (rv_e != cid_e)]
-            if len(rv_fg) == 0:
-                continue
-            u_nb, c_nb = np.unique(rv_fg, return_counts=True)
-            tot_c = int(c_nb.sum())
-            top_i = int(np.argmax(c_nb))
-            top_c, top_cnt = int(u_nb[top_i]), int(c_nb[top_i])
-            if int(enc_a[top_c]) >= max(96, 2 * int(enc_a[cid_e])) and top_cnt >= 0.62 * float(tot_c):
-                nb_m = cc_enc[y0:y1, x0:x1] == top_c
-                if np.any(nb_m):
-                    pid_e = int(pal_grid[y0:y1, x0:x1][m_e][0])
-                    nb_pid = int(pal_grid[y0:y1, x0:x1][nb_m][0])
-                    de_v = (
-                        float(oklab_dist_w(pal_arr_enc[pid_e : pid_e + 1], pal_arr_enc[nb_pid : nb_pid + 1], chroma_weight=2.0)[0])
-                        if (0 <= pid_e < len(pal_arr_enc) and 0 <= nb_pid < len(pal_arr_enc))
-                        else 0.0
-                    )
-                    if de_v <= 0.34 or int(enc_a[cid_e]) < 64:
-                        pal_grid[y0:y1, x0:x1][m_e] = nb_pid
-                        changed_enc = True
-        if not changed_enc:
-            break
+    # Re-run speck assimilation after weak-seam pruning (BEFORE interlocking-finger opening)
+    pal_grid = _assimilate_enclosed_specks_2x(pal_grid, pal_labs, island_mask_2x)
 
     pal_grid = _prune_interlocking_fingers_2x(
         pal_grid, pal_labs, v4.corner, island_mask_2x,
         open_radius_2x=3, min_finger_diag_2x=8.0, min_core_area_2x=120, n_passes=3,
     )
+    pal_grid = _assimilate_enclosed_specks_2x(pal_grid, pal_labs, island_mask_2x)
 
     # Remove only isolated 1-px 4-neighbor spikes without eroding 1-2 px thin color filaments
     c0 = pal_grid[1:-1, 1:-1]
@@ -1103,7 +1149,7 @@ def build_disjoint_color_layer_2x(
                         best_de = float(oklab_dist_w(pal_arr[pid_s : pid_s + 1], pal_arr[best_pid : best_pid + 1], chroma_weight=2.0)[0])
                     else:
                         best_de = 0.0
-                    if best_de <= 0.34 or int(sm_a[cid_s]) < 64:
+                    if best_de <= 0.30 or int(sm_a[cid_s]) < 20:
                         pal_grid[y0:y1, x0:x1][m_s] = best_pid
                         changed_sm = True
                 continue
@@ -1124,7 +1170,7 @@ def build_disjoint_color_layer_2x(
                 if de_v < best_de:
                     best_de = de_v
                     best_pid = nb_pid
-            if best_pid >= 0 and (best_de <= 0.24 or int(sm_a[cid_s]) < 48):
+            if best_pid >= 0 and (best_de <= 0.22 or int(sm_a[cid_s]) < 20):
                 pal_grid[y0:y1, x0:x1][m_s] = best_pid
                 changed_sm = True
         if not changed_sm:
@@ -1138,6 +1184,7 @@ def build_disjoint_color_layer_2x(
         island_mask_2x=island_mask_2x, ridge_h_2x=rb_h_2x, ridge_v_2x=rb_v_2x,
         ink_mask_2x=ink_mask_2x,
     )
+    pal_grid = _assimilate_enclosed_specks_2x(pal_grid, pal_labs, island_mask_2x)
 
     cc_final = sk_label(pal_grid + 1, connectivity=1)
     cc_final[pal_grid < 0] = 0
