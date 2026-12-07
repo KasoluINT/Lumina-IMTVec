@@ -30,6 +30,79 @@ from .ink_extract import InkLayerBundle, _seal_t_junctions_for_partition_2x
 from .source_accents import source_colour_accent_ids
 
 
+def _quantize_palette_uniform_spectrum(
+    fine_labs: np.ndarray,
+    fine_w: np.ndarray,
+    color_cap: int,
+    *,
+    cw: float = 3.2,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Uniformly sample `color_cap` palette entries across the image's OKLab color spectrum
+    via farthest-point sampling, always pinning Pure Black (#000000) and Pure White (#ffffff),
+    then assign every fine region color to its nearest palette entry."""
+    n = len(fine_labs)
+    cap = max(4, int(color_cap))
+    pts = fine_labs.astype(np.float64)
+    w_scale = np.array([1.0, float(cw), float(cw)], dtype=np.float64)
+    pts_w = pts * w_scale[None, :]
+
+    # Always pin Pure Black (0, 0, 0) and Pure White (1, 0, 0) in OKLab
+    black_lab = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+    white_lab = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    selected_labs: list[np.ndarray] = [black_lab, white_lab]
+    selected_w: list[np.ndarray] = [black_lab * w_scale, white_lab * w_scale]
+
+    # Minimum squared weighted OKLab distance from each candidate to the selected palette
+    d2_b = np.sum((pts_w - selected_w[0][None, :]) ** 2, axis=1)
+    d2_w = np.sum((pts_w - selected_w[1][None, :]) ** 2, axis=1)
+    min_d2 = np.minimum(d2_b, d2_w)
+
+    used = np.zeros(n, dtype=bool)
+    while len(selected_labs) < cap:
+        cand_d2 = np.where(used, -1.0, min_d2)
+        best_i = int(np.argmax(cand_d2))
+        if cand_d2[best_i] <= 1e-10:
+            break
+        used[best_i] = True
+        selected_labs.append(pts[best_i].copy())
+        sw = pts_w[best_i].copy()
+        selected_w.append(sw)
+        new_d2 = np.sum((pts_w - sw[None, :]) ** 2, axis=1)
+        min_d2 = np.minimum(min_d2, new_d2)
+
+    pal_arr = np.asarray(selected_labs, dtype=np.float64)
+    pal_w = pal_arr * w_scale[None, :]
+
+    # Match every region's original color to its strictly closest palette color
+    # Chunked distance matrix to keep memory tiny even for large n
+    inv = np.empty(n, dtype=np.int32)
+    chunk = 512
+    for s0 in range(0, n, chunk):
+        s1 = min(n, s0 + chunk)
+        diff = pts_w[s0:s1, None, :] - pal_w[None, :, :]
+        dist2 = np.sum(diff * diff, axis=2)
+        inv[s0:s1] = np.argmin(dist2, axis=1).astype(np.int32)
+
+    # Compact to actually used palette entries; keep Pure Black (idx 0) and Pure White (idx 1) pinned
+    used_k = np.unique(inv)
+    final_labs = np.zeros((len(used_k), 3), dtype=np.float32)
+    remap = np.full(len(pal_arr), -1, dtype=np.int32)
+    for new_i, old_k in enumerate(used_k.tolist()):
+        remap[old_k] = new_i
+        if old_k in (0, 1):
+            final_labs[new_i] = pal_arr[old_k].astype(np.float32)
+        else:
+            m_k = inv == old_k
+            wk = fine_w[m_k]
+            wsum = float(np.sum(wk))
+            if wsum > 1e-6:
+                final_labs[new_i] = (np.sum(pts[m_k] * wk[:, None], axis=0) / wsum).astype(np.float32)
+            else:
+                final_labs[new_i] = pal_arr[old_k].astype(np.float32)
+
+    return remap[inv].astype(np.int32), final_labs
+
+
 def _quantize_palette_similarity_first(
     fine_labs: np.ndarray,
     fine_w: np.ndarray,
@@ -985,10 +1058,10 @@ def build_disjoint_color_layer_2x(
             if n_fine < color_floor and len(active_cids) >= color_floor:
                 pal_idx_arr, pal_labs_arr = consolidate_lab_palette_cpp(labs_act, chroma_weight=cw, tol=0.008)
         else:
-            # Stage 2: Similarity-first agglomerative quantization (merges huge-area subtle gradients
-            # first by perceptual dE, preserving small vivid distinct accents within `color_cap`)
-            inv_k, pal_labs_arr = _quantize_palette_similarity_first(
-                fine_labs, fine_w, color_cap, cw=cw, tol_sim=0.022, area_gamma=0.20,
+            # Stage 2: Uniform color-spectrum farthest-point quantization with pinned Pure Black & Pure White
+            # anchors, then nearest-color matching so distinct hues/white satin never drift into skin tones.
+            inv_k, pal_labs_arr = _quantize_palette_uniform_spectrum(
+                fine_labs, fine_w, color_cap, cw=cw,
             )
             pal_idx_arr = inv_k[pal_idx_arr].astype(np.int32)
 

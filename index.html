@@ -2598,6 +2598,34 @@ fetch('/healthz').then(r => r.json()).then(h => {
 });
 
 refreshHistory();
+
+(function checkRemoteUpdate() {
+  const IGNORED_KEY = 'lumina_imtvec_ignored_ver';
+  fetch('/api/check_update').then(r => r.json()).then(u => {
+    if (!u || !u.ok || !u.has_update || !u.latest_version) return;
+    try {
+      if (localStorage.getItem(IGNORED_KEY) === String(u.latest_version)) return;
+    } catch (_) {}
+    const box = document.createElement('div');
+    box.id = 'updateToast';
+    box.style.cssText = 'position:fixed;right:20px;bottom:20px;z-index:9999;max-width:340px;background:#1b1f2a;color:#eef2ff;border:1px solid rgba(139,92,246,.45);border-radius:12px;padding:14px 16px;box-shadow:0 12px 32px rgba(0,0,0,.45);font-family:inherit;font-size:13px;line-height:1.5;';
+    box.innerHTML =
+      `<div style="font-weight:700;font-size:14px;margin-bottom:4px;">发现新版本 v${esc(u.latest_version)}</div>` +
+      `<div style="color:#9aa4b8;margin-bottom:12px;">当前本地版本 v${esc(u.current_version)}，可按需更新（不强制）。</div>` +
+      `<div style="display:flex;gap:8px;justify-content:flex-end;">` +
+      `<button id="btnIgnoreUpdate" type="button" style="background:transparent;color:#9aa4b8;border:1px solid rgba(154,164,184,.35);border-radius:8px;padding:5px 10px;cursor:pointer;font-size:12px;">忽略此版本</button>` +
+      `<a href="${esc(u.release_url)}" target="_blank" rel="noopener" style="background:#7c3aed;color:#fff;text-decoration:none;border-radius:8px;padding:5px 12px;font-weight:600;font-size:12px;">前往下载</a>` +
+      `</div>`;
+    document.body.appendChild(box);
+    const btnIgn = box.querySelector('#btnIgnoreUpdate');
+    if (btnIgn) {
+      btnIgn.addEventListener('click', () => {
+        try { localStorage.setItem(IGNORED_KEY, String(u.latest_version)); } catch (_) {}
+        box.remove();
+      });
+    }
+  }).catch(() => {});
+})();
 </script>
 </body>
 </html>

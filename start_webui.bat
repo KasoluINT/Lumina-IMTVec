@@ -4,7 +4,7 @@ setlocal EnableExtensions
 cd /d "%~dp0"
 
 echo ============================================================
-echo   Lumina-IMTVec Studio v2.1.3 - 26ch Dual-Layer SVG Engine
+echo   Lumina-IMTVec Studio v2.1.4 - 26ch Dual-Layer SVG Engine
 echo ============================================================
 
 set "VENV_PY=%~dp0.venv\Scripts\python.exe"

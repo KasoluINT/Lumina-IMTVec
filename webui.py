@@ -45,7 +45,63 @@ OUT_DIR.mkdir(parents=True, exist_ok=True)
 NS_SVG = "http://www.w3.org/2000/svg"
 ET.register_namespace("", NS_SVG)
 
-VERSION = "4.5.3"
+VERSION = "4.5.4"
+RELEASE_VERSION = "2.1.4"
+GITHUB_REPO = "KasoluINT/Lumina-IMTVec"
+_UPDATE_CACHE_TTL = 600.0
+_update_cache_lock = threading.Lock()
+_update_cache: dict[str, object] = {"ts": 0.0, "data": None}
+
+
+def _parse_semver(v: str) -> tuple[int, ...]:
+    nums = re.findall(r"\d+", str(v or ""))
+    return tuple(int(x) for x in nums[:4]) if nums else (0,)
+
+
+def _check_remote_update() -> dict[str, object]:
+    now = time.time()
+    with _update_cache_lock:
+        if _update_cache["data"] is not None and (now - float(_update_cache["ts"])) < _UPDATE_CACHE_TTL:
+            return dict(_update_cache["data"])  # type: ignore[arg-type]
+
+    result: dict[str, object] = {
+        "ok": False,
+        "current_version": RELEASE_VERSION,
+        "latest_version": RELEASE_VERSION,
+        "has_update": False,
+        "release_url": f"https://github.com/{GITHUB_REPO}/releases/latest",
+        "release_name": "",
+    }
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": f"Lumina-IMTVec/{RELEASE_VERSION}",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=4.0) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        tag = str(payload.get("tag_name") or "").strip()
+        latest_v = tag.lstrip("vV")
+        if latest_v:
+            has_upd = _parse_semver(latest_v) > _parse_semver(RELEASE_VERSION)
+            result = {
+                "ok": True,
+                "current_version": RELEASE_VERSION,
+                "latest_version": latest_v,
+                "has_update": has_upd,
+                "release_url": str(payload.get("html_url") or result["release_url"]),
+                "release_name": str(payload.get("name") or tag),
+            }
+    except Exception:
+        pass
+
+    with _update_cache_lock:
+        _update_cache["ts"] = now
+        _update_cache["data"] = dict(result)
+    return result
 THUMB_PX = 220
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 VOLATILE_KEYS = ("progress", "stage")
@@ -583,6 +639,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             elif rec.get("status") == "running":
                 rec["elapsed"] = round(time.time() - float(rec.get("started", time.time())), 1)
             return self._send_json(rec)
+
+        if path == "/api/check_update":
+            return self._send_json(_check_remote_update())
 
         if path.startswith("/thumb/"):
             jid = path[len("/thumb/"):]

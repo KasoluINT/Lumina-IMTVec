@@ -478,7 +478,7 @@ def _partition_ink_ribbons_by_color_2x(
                 if c_ch2[ru] < 0.048 and c_ch2[rv] < 0.048:
                     dab = math.hypot(float(c_lab2[ru, 1] - c_lab2[rv, 1]), float(c_lab2[ru, 2] - c_lab2[rv, 2]))
                     dl = abs(float(c_lab2[ru, 0] - c_lab2[rv, 0]))
-                    if dab < 0.036 and dl <= 0.68:
+                    if dab < 0.028 and dl <= 0.18:
                         parent_m[max(ru, rv)] = min(ru, rv)
             lut_m = np.array([_find_m(k) for k in range(n_c2)], dtype=np.int32)
             comp = np.where(ink_mask_2x, lut_m[comp], 0)
@@ -531,13 +531,19 @@ def _partition_ink_ribbons_by_color_2x(
         ch_pts = np.hypot(lab_pts[:, 1], lab_pts[:, 2])
         med_ch = float(np.median(ch_pts))
         p75_ch = float(np.percentile(ch_pts, 75))
-        if med_ch >= 0.055 or p75_ch >= 0.080:
+        if med_ch >= 0.045 or p75_ch >= 0.065:
             # Chromatic ink stroke: extract its most prominent/salient core color
             # (top 40% highest-chroma core pixels) rather than forcing it to global black.
             ord_ch = np.argsort(ch_pts, kind="mergesort")
             lo_ch = min(len(ord_ch) - 1, int(0.60 * len(ord_ch)))
             ink_rgbs[cid] = np.clip(
                 np.rint(np.median(rgb_pts[ord_ch[lo_ch:]].astype(np.float64), axis=0)), 0, 255
+            ).astype(np.uint8)
+        elif med_l > 0.24 and not (sur_l <= 0.36 and med_l > sur_l + 0.12):
+            # Medium/light grey or slate-blue ink stroke (e.g. satin fold lines):
+            # sample its actual core color directly instead of snapping to global black.
+            ink_rgbs[cid] = np.clip(
+                np.rint(np.median(rgb_pts.astype(np.float64), axis=0)), 0, 255
             ).astype(np.uint8)
         elif sur_l <= 0.36 and med_l > sur_l + 0.12:
             lo_k = int(0.68 * len(ord_l))
