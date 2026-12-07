@@ -5,5 +5,6 @@ scipy>=1.15.0
 scikit-image>=0.25.0
 shapely>=2.1.0
 onnxruntime>=1.22.0
+resvg-py>=0.2.0
 flask>=3.0.0
 waitress>=3.0.0

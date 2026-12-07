@@ -167,7 +167,7 @@ def infer_v4_field_onnx(
     return decode_v4_tensor(p1)
 
 
-class _RefinerResBlock(nn.Module):
+class _RefinerResBlock(nn.Module if nn is not None else object):
     def __init__(self, ch: int, dilation: int = 1) -> None:
         super().__init__()
         self.conv1 = nn.Conv2d(ch, ch, 3, padding=dilation, dilation=dilation, bias=False)
@@ -181,7 +181,7 @@ class _RefinerResBlock(nn.Module):
         return F.silu(x + h)
 
 
-class HeatmapRefinerNet(nn.Module):
+class HeatmapRefinerNet(nn.Module if nn is not None else object):
     """Stage-2 heatmap-to-heatmap refiner (9 ch -> 1 ch de-clouded `ink_center` logit)."""
 
     def __init__(self, in_ch: int = 9, base: int = 32) -> None:
@@ -236,7 +236,7 @@ class HeatmapRefinerNet(nn.Module):
         return self.head(u0)
 
 
-class HeatmapRefinerONNX(nn.Module):
+class HeatmapRefinerONNX(nn.Module if nn is not None else object):
     """Sigmoid-wrapped Stage-2 refiner for direct `[0, 1]` ONNX inference."""
 
     def __init__(self, refiner: HeatmapRefinerNet) -> None:

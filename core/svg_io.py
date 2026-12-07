@@ -9,7 +9,10 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 from PIL import Image
-import resvg_py
+try:
+    import resvg_py
+except ImportError:  # pragma: no cover - optional when only SVG export is needed
+    resvg_py = None  # type: ignore[assignment]
 
 from .bezier import BezierPath, build_variable_width_envelope, fmt_coord
 
@@ -152,6 +155,11 @@ def export_contour_wireframe_svg(
 
 def render_svg_rgba(svg_text: str, width: int | None = None, height: int | None = None) -> np.ndarray:
     """Fast in-memory Rust `resvg` rasterization returning `(H, W, 4)` uint8 RGBA."""
+    if resvg_py is None:
+        raise ImportError(
+            "resvg-py is required for SVG rasterization (`render_svg_rgba`). "
+            "Install it with: pip install resvg-py"
+        )
     png_bytes = resvg_py.svg_to_bytes(svg_string=svg_text, width=width, height=height)
     import io
     with Image.open(io.BytesIO(png_bytes)) as im:
