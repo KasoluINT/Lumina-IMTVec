@@ -10,6 +10,7 @@ atomic `os.replace` so concurrent worker processes never race on `_field_tracer_
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -30,7 +31,32 @@ _KIND_TO_ID = {"junction": 0, "cnn_corner": 1, "g1_transition": 2, "border": 3, 
 _ID_TO_KIND = {v: k for k, v in _KIND_TO_ID.items()}
 
 _DLL_HANDLE: ctypes.CDLL | None = None
+_DLL_TRIED = False
 _THREAD_LOCK = threading.Lock()
+
+
+def _cpp_disabled_by_env() -> bool:
+    return os.environ.get("LBVEC_USE_CPP", "1").strip().lower() in ("0", "false", "no", "off")
+
+
+def _try_ensure_dll() -> ctypes.CDLL | None:
+    """Return loaded C++ DLL or None cleanly when LBVEC_USE_CPP=0 or ziglang/DLL is unavailable."""
+    global _DLL_TRIED
+    if _cpp_disabled_by_env():
+        return None
+    if _DLL_HANDLE is not None:
+        return _DLL_HANDLE
+    if _DLL_TRIED:
+        return None
+    try:
+        return _ensure_dll()
+    except Exception:
+        _DLL_TRIED = True
+        return None
+
+
+def is_cpp_available() -> bool:
+    return _try_ensure_dll() is not None
 
 
 def _acquire_file_lock_win(fd: int, timeout_s: float = 120.0) -> None:
@@ -584,7 +610,31 @@ def consolidate_lab_palette_cpp(
     n_active = int(labs.shape[0])
     if n_active == 0:
         return np.zeros((0,), dtype=np.int32), np.zeros((0, 3), dtype=np.float32)
-    lib = _ensure_dll()
+    lib = _try_ensure_dll()
+    if lib is None:
+        arr = np.asarray(labs, dtype=np.float32)
+        cw = float(chroma_weight)
+        t2 = float(tol) * float(tol)
+        centers: list[np.ndarray] = []
+        idx_out = np.zeros(n_active, dtype=np.int32)
+        for i in range(n_active):
+            v = arr[i]
+            best_c = -1
+            best_d2 = t2
+            for ci, c in enumerate(centers):
+                dl = float(v[0] - c[0])
+                da = float(v[1] - c[1]) * cw
+                db = float(v[2] - c[2]) * cw
+                d2 = dl * dl + da * da + db * db
+                if d2 <= best_d2:
+                    best_d2 = d2
+                    best_c = ci
+            if best_c >= 0:
+                idx_out[i] = best_c
+            else:
+                idx_out[i] = len(centers)
+                centers.append(v.copy())
+        return idx_out, np.asarray(centers, dtype=np.float32)
     labs_c = np.ascontiguousarray(labs, dtype=np.float32)
     out_idx = np.empty((n_active,), dtype=np.int32)
     out_pal = np.empty((n_active, 3), dtype=np.float32)
@@ -604,7 +654,19 @@ def sample_cubic_batch_cpp(ctrl: np.ndarray, steps_per_seg: int = 8) -> np.ndarr
     n_seg = int(ctrl.shape[0])
     if n_seg <= 0 or steps_per_seg <= 0:
         return np.zeros((0, 2), dtype=np.float64)
-    lib = _ensure_dll()
+    lib = _try_ensure_dll()
+    if lib is None:
+        t = np.linspace(0.0, 1.0, steps_per_seg + 1, dtype=np.float64)
+        mt = 1.0 - t
+        b0 = (mt ** 3)[:, None]
+        b1 = (3.0 * (mt ** 2) * t)[:, None]
+        b2 = (3.0 * mt * (t ** 2))[:, None]
+        b3 = (t ** 3)[:, None]
+        parts = []
+        for i in range(n_seg):
+            pts = b0 * ctrl[i, 0] + b1 * ctrl[i, 1] + b2 * ctrl[i, 2] + b3 * ctrl[i, 3]
+            parts.append(pts if i == 0 else pts[1:])
+        return np.vstack(parts) if parts else np.zeros((0, 2), dtype=np.float64)
     p0 = np.ascontiguousarray(ctrl[:, 0, :], dtype=np.float64)
     p1 = np.ascontiguousarray(ctrl[:, 1, :], dtype=np.float64)
     p2 = np.ascontiguousarray(ctrl[:, 2, :], dtype=np.float64)
@@ -650,7 +712,9 @@ def extend_bevel_seams_component_cpp(
     n_ep = int(len(ep_ys))
     if n_ep <= 0:
         return False, (0, 0, 0, 0)
-    lib = _ensure_dll()
+    lib = _try_ensure_dll()
+    if lib is None:
+        return False, (0, 0, 0, 0)
     sh, sw = sub.shape
     sub_c = np.ascontiguousarray(sub, dtype=np.int32)
     m_c = np.ascontiguousarray(m_comp, dtype=np.uint8)
@@ -709,7 +773,38 @@ def sample_mixed_path_cpp(kinds: np.ndarray, ctrl: np.ndarray, step: float = 0.5
     n_seg = int(len(kinds))
     if n_seg <= 0:
         return np.zeros((0, 2), dtype=np.float64)
-    lib = _ensure_dll()
+    lib = _try_ensure_dll()
+    if lib is None:
+        st = max(float(step), 0.1)
+        parts: list[np.ndarray] = []
+        for i in range(n_seg):
+            k = int(kinds[i])
+            c = ctrl[i]
+            if k == 0:
+                p0, p1 = c[0], c[1]
+                d = float(math.hypot(p1[0] - p0[0], p1[1] - p0[1]))
+                n = max(1, int(math.ceil(d / st)))
+                ts = np.linspace(0.0 if i == 0 else 1.0 / n, 1.0, n + (1 if i == 0 else 0))[:, None]
+                parts.append(p0 * (1.0 - ts) + p1 * ts)
+            elif k == 1:
+                p0, p1, p2 = c[0], c[1], c[2]
+                d = float(math.hypot(p1[0] - p0[0], p1[1] - p0[1]) + math.hypot(p2[0] - p1[0], p2[1] - p1[1]))
+                n = max(2, int(math.ceil(d / st)))
+                t = np.linspace(0.0 if i == 0 else 1.0 / n, 1.0, n + (1 if i == 0 else 0))[:, None]
+                mt = 1.0 - t
+                parts.append((mt * mt) * p0 + (2.0 * mt * t) * p1 + (t * t) * p2)
+            else:
+                p0, p1, p2, p3 = c[0], c[1], c[2], c[3]
+                d = float(
+                    math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+                    + math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+                    + math.hypot(p3[0] - p2[0], p3[1] - p2[1])
+                )
+                n = max(2, int(math.ceil(d / st)))
+                t = np.linspace(0.0 if i == 0 else 1.0 / n, 1.0, n + (1 if i == 0 else 0))[:, None]
+                mt = 1.0 - t
+                parts.append((mt ** 3) * p0 + 3.0 * (mt ** 2) * t * p1 + 3.0 * mt * (t ** 2) * p2 + (t ** 3) * p3)
+        return np.vstack(parts) if parts else np.zeros((0, 2), dtype=np.float64)
     k_c = np.ascontiguousarray(kinds, dtype=np.uint8)
     c_c = np.ascontiguousarray(ctrl, dtype=np.float64)
     k_ptr = k_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
@@ -734,7 +829,36 @@ def simplify_bezier_batch_cpp(
     n_seg = int(len(kinds))
     if n_seg <= 0:
         return kinds, ctrl
-    lib = _ensure_dll()
+    lib = _try_ensure_dll()
+    if lib is None:
+        from .bezier import _try_merge_g1_cubics
+
+        if not allow_span_merge:
+            return np.asarray(kinds, dtype=np.uint8), np.asarray(ctrl, dtype=np.float64)
+        out_k = [int(k) for k in kinds.tolist()]
+        out_c = [np.asarray(c, dtype=np.float64) for c in ctrl]
+        changed = True
+        iters = 0
+        while changed and len(out_k) >= 2 and iters < 4:
+            changed = False
+            iters += 1
+            nk: list[int] = []
+            nc: list[np.ndarray] = []
+            i = 0
+            while i < len(out_k):
+                if i + 1 < len(out_k) and out_k[i] == 2 and out_k[i + 1] == 2:
+                    merged = _try_merge_g1_cubics(out_c[i], out_c[i + 1], merge_tol)
+                    if merged is not None:
+                        nk.append(2)
+                        nc.append(merged)
+                        i += 2
+                        changed = True
+                        continue
+                nk.append(out_k[i])
+                nc.append(out_c[i])
+                i += 1
+            out_k, out_c = nk, nc
+        return np.asarray(out_k, dtype=np.uint8), np.asarray(out_c, dtype=np.float64)
     k_in = np.ascontiguousarray(kinds, dtype=np.uint8)
     c_in = np.ascontiguousarray(ctrl, dtype=np.float64)
     k_out = np.empty((n_seg,), dtype=np.uint8)

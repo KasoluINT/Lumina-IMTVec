@@ -11,7 +11,7 @@ from skimage.measure import find_contours
 
 from . import LayeredShapeRecord, _point_in_ring, _shoelace_area, _signed_area_pts
 from ..bezier import BezierPath, BezierSegment, chord_lengths, fit_closed_circle_or_ellipse, is_collinear_segment, unit
-from ..field_tracer_cpp import compile_component_rings_cpp, compile_planar_color_shapes_cpp
+from ..field_tracer_cpp import compile_component_rings_cpp, compile_planar_color_shapes_cpp, is_cpp_available
 from ..v4_schema import DecodedV4Field
 from .curve_fit import (
     _chord_state_lowpass_closed,
@@ -460,7 +460,7 @@ def _extract_component_bezier_shapes(
     rings.sort(key=lambda item: -item[1])
     n_r = len(rings)
 
-    if use_cpp and os.environ.get("LBVEC_USE_CPP", "1") != "0":
+    if use_cpp and is_cpp_available():
         solid_skip = np.zeros(n_r, dtype=np.uint8)
         if ink_hole_check_sub is not None:
             mh, mw = ink_hole_check_sub.shape
@@ -767,7 +767,7 @@ def _compile_disjoint_planar_color_shapes(
     if n_reg <= 0 or not np.any(planar_reg >= 0):
         return [], 0
 
-    if use_cpp and os.environ.get("LBVEC_USE_CPP", "1") != "0":
+    if use_cpp and is_cpp_available():
         reg_lumas_cpp = [_hex_luma(hx) for hx in reg_hexes]
         raw_shapes, n_snapped_cpp = compile_planar_color_shapes_cpp(
             planar_reg, reg_lumas_cpp, bg_luma, v4_corner, w_1x, h_1x,

@@ -839,10 +839,11 @@ def main() -> None:
     args = ap.parse_args()
 
     try:
-        from core.field_tracer_cpp import _ensure_dll
-        _ensure_dll()
+        from core.field_tracer_cpp import is_cpp_available
+        if not is_cpp_available():
+            sys.stderr.write("[WebStudio] Info: C++17 kernel unavailable or disabled (LBVEC_USE_CPP=0); using pure-Python fallback.\n")
     except Exception as exc:
-        sys.stderr.write(f"[WebStudio] Warning: C++17 kernel prebuild failed: {exc}\n")
+        sys.stderr.write(f"[WebStudio] Warning: C++17 kernel check failed ({exc}); using pure-Python fallback.\n")
 
     _load_jobs()
     hw = _hardware_health()

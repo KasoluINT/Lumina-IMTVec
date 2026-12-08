@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+import os
 
 import numpy as np
 from scipy.ndimage import map_coordinates
@@ -333,8 +334,9 @@ def build_v4_traced_canvas(
 
     pins, raw_c0_cnt = _extract_typed_nodes(v4)
     if use_cpp:
-        from .field_tracer_cpp import trace_v4_canvas_cpp
-        return trace_v4_canvas_cpp(v4, pins, raw_c0_cnt, bezier_tol=bezier_tol)
+        from .field_tracer_cpp import is_cpp_available, trace_v4_canvas_cpp
+        if is_cpp_available():
+            return trace_v4_canvas_cpp(v4, pins, raw_c0_cnt, bezier_tol=bezier_tol)
 
     pin_xy = np.array([[p.x, p.y] for p in pins], dtype=np.float64) if pins else np.zeros((0, 2), dtype=np.float64)
     pin_tree = cKDTree(pin_xy) if len(pin_xy) > 0 else None
