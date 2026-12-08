@@ -4,7 +4,7 @@ setlocal EnableExtensions
 cd /d "%~dp0"
 
 echo ====================================================================
-echo   Lumina-IMTVec · Subpixel-Vec Studio v3.0.0 (C++17 Accelerated)
+echo   Lumina-IMTVec - Subpixel-Vec Studio v3.0.0 (C++17 Accelerated)
 echo ====================================================================
 
 set "VENV_PY=%~dp0.venv\Scripts\python.exe"
@@ -18,32 +18,32 @@ if exist "%VENV_PY%" (
     goto :check_deps
 )
 
-:: 2. Reuse existing machine Python if all runtime dependencies are ALREADY installed (never redownload!)
+:: 2. Reuse existing machine Python if all runtime dependencies are ALREADY installed
 if exist "D:\Lumina-Stroke-Stitch\.venv-train\Scripts\python.exe" (
     "D:\Lumina-Stroke-Stitch\.venv-train\Scripts\python.exe" -c "%DEPS_CHECK%" >nul 2>nul
-    if %errorlevel%==0 (
+    if not errorlevel 1 (
         set "PY=D:\Lumina-Stroke-Stitch\.venv-train\Scripts\python.exe"
         goto :launch
     )
 )
 
 where python >nul 2>nul
-if %errorlevel%==0 (
+if not errorlevel 1 (
     python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>nul
-    if %errorlevel%==0 (
+    if not errorlevel 1 (
         python -c "%DEPS_CHECK%" >nul 2>nul
-        if %errorlevel%==0 (
+        if not errorlevel 1 (
             set "PY=python"
             goto :launch
         )
     )
 )
 
-:: 3. Otherwise bootstrap a clean isolated local .venv
+:: 3. Otherwise create isolated local .venv
 where py >nul 2>nul
-if %errorlevel%==0 (
+if not errorlevel 1 (
     py -3.12 -c "import sys" >nul 2>nul
-    if %errorlevel%==0 (
+    if not errorlevel 1 (
         echo [Setup] Creating isolated .venv with Python 3.12...
         py -3.12 -m venv "%~dp0.venv"
         if exist "%VENV_PY%" (
@@ -54,9 +54,9 @@ if %errorlevel%==0 (
 )
 
 where python >nul 2>nul
-if %errorlevel%==0 (
+if not errorlevel 1 (
     python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>nul
-    if %errorlevel%==0 (
+    if not errorlevel 1 (
         echo [Setup] Creating isolated .venv with system Python...
         python -m venv "%~dp0.venv"
         if exist "%VENV_PY%" (
@@ -69,11 +69,11 @@ if %errorlevel%==0 (
 echo [Setup] No Python 3.10+ found. Bootstrapping portable Python 3.12 via uv...
 if not exist "%~dp0.tools" mkdir "%~dp0.tools"
 where uv >nul 2>nul
-if %errorlevel%==0 (
+if not errorlevel 1 (
     uv venv --python 3.12 --seed "%~dp0.venv"
 ) else (
     if not exist "%UV_EXE%" (
-        powershell -NoProfile -ExecutionPolicy Bypass -Command "$ProgressPreference='SilentlyContinue'; $z=Join-Path '%~dp0.tools' 'uv.zip'; Invoke-WebRequest -Uri 'https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip' -OutFile $z; Expand-Archive -Path $z -DestinationPath '%~dp0.tools' -Force; Remove-Item $z -Force"
+        powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-WebRequest -Uri 'https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip' -OutFile '%~dp0.tools\uv.zip'; Expand-Archive -Path '%~dp0.tools\uv.zip' -DestinationPath '%~dp0.tools' -Force; Remove-Item '%~dp0.tools\uv.zip' -Force"
     )
     "%UV_EXE%" venv --python 3.12 --seed "%~dp0.venv"
 )
@@ -108,7 +108,11 @@ if not exist "%LIMTVEC_DATA%" mkdir "%LIMTVEC_DATA%"
 
 echo Python : %PY%
 echo Data   : %LIMTVEC_DATA%
-echo Starting Lumina-IMTVec · Subpixel-Vec Studio at http://127.0.0.1:8092 ...
+if "%~1"=="--check-only" (
+    "%PY%" -B webui.py --check-only
+    exit /b %errorlevel%
+)
+echo Starting Lumina-IMTVec Subpixel-Vec Studio at http://127.0.0.1:8092 ...
 start "" "http://127.0.0.1:8092"
 "%PY%" -B webui.py --host 127.0.0.1 --port 8092 %*
 if errorlevel 1 pause

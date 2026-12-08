@@ -554,10 +554,15 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Lumina-IMTVec · Subpixel-Vec Studio WebUI")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8092)
+    ap.add_argument("--check-only", action="store_true", help="Verify runtime environment and exit")
     args = ap.parse_args(argv)
 
-    _load_jobs()
     cpp_ok = is_cpp_available()
+    if args.check_only:
+        print(f"[CHECK-OK] Lumina-IMTVec Subpixel-Vec v{RELEASE_VERSION} | C++17={cpp_ok}", flush=True)
+        return 0
+
+    _load_jobs()
     srv = ThreadingHTTPServer((args.host, args.port), StudioHandler)
     print(
         f"[Lumina-IMTVec · Subpixel-Vec v{RELEASE_VERSION}] "
