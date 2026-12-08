@@ -1,6 +1,6 @@
 [project]
 name = "lumina-imtvec"
-version = "2.1.4"
+version = "2.1.5"
 description = "25-channel neural field & zero-overlap planar half-edge dual-layer Cubic Bezier SVG vectorization engine"
 readme = "README.md"
 license = { file = "LICENSE" }

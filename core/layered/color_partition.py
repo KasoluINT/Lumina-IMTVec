@@ -36,32 +36,33 @@ def _quantize_palette_uniform_spectrum(
     color_cap: int,
     *,
     cw: float = 3.2,
+    area_alpha: float = 0.28,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Uniformly sample `color_cap` palette entries across the image's OKLab color spectrum
-    via farthest-point sampling, always pinning Pure Black (#000000) and Pure White (#ffffff),
-    then assign every fine region color to its nearest palette entry."""
+    via weak-area-weighted farthest-point sampling (`d * area**alpha`), always pinning
+    Pure Black (#000000) and Pure White (#ffffff), then refine non-anchor centers and
+    assign every fine region color to its nearest palette entry."""
     n = len(fine_labs)
     cap = max(4, int(color_cap))
     pts = fine_labs.astype(np.float64)
+    w_arr = np.maximum(fine_w.astype(np.float64), 1.0)
+    w_weak = np.power(w_arr, float(area_alpha))
     w_scale = np.array([1.0, float(cw), float(cw)], dtype=np.float64)
     pts_w = pts * w_scale[None, :]
 
-    # Always pin Pure Black (0, 0, 0) and Pure White (1, 0, 0) in OKLab
+    # Only pin Pure Black (0, 0, 0) in OKLab; let white/silver/skin emerge naturally from the image spectrum
     black_lab = np.array([0.0, 0.0, 0.0], dtype=np.float64)
-    white_lab = np.array([1.0, 0.0, 0.0], dtype=np.float64)
-    selected_labs: list[np.ndarray] = [black_lab, white_lab]
-    selected_w: list[np.ndarray] = [black_lab * w_scale, white_lab * w_scale]
+    selected_labs: list[np.ndarray] = [black_lab]
+    selected_w: list[np.ndarray] = [black_lab * w_scale]
 
     # Minimum squared weighted OKLab distance from each candidate to the selected palette
-    d2_b = np.sum((pts_w - selected_w[0][None, :]) ** 2, axis=1)
-    d2_w = np.sum((pts_w - selected_w[1][None, :]) ** 2, axis=1)
-    min_d2 = np.minimum(d2_b, d2_w)
+    min_d2 = np.sum((pts_w - selected_w[0][None, :]) ** 2, axis=1)
 
     used = np.zeros(n, dtype=bool)
     while len(selected_labs) < cap:
-        cand_d2 = np.where(used, -1.0, min_d2)
-        best_i = int(np.argmax(cand_d2))
-        if cand_d2[best_i] <= 1e-10:
+        cand_score = np.where(used, -1.0, np.sqrt(np.maximum(min_d2, 0.0)) * w_weak)
+        best_i = int(np.argmax(cand_score))
+        if cand_score[best_i] <= 1e-8:
             break
         used[best_i] = True
         selected_labs.append(pts[best_i].copy())
@@ -71,34 +72,37 @@ def _quantize_palette_uniform_spectrum(
         min_d2 = np.minimum(min_d2, new_d2)
 
     pal_arr = np.asarray(selected_labs, dtype=np.float64)
-    pal_w = pal_arr * w_scale[None, :]
+    n_pal = len(pal_arr)
 
-    # Match every region's original color to its strictly closest palette color
-    # Chunked distance matrix to keep memory tiny even for large n
-    inv = np.empty(n, dtype=np.int32)
-    chunk = 512
-    for s0 in range(0, n, chunk):
-        s1 = min(n, s0 + chunk)
-        diff = pts_w[s0:s1, None, :] - pal_w[None, :, :]
-        dist2 = np.sum(diff * diff, axis=2)
-        inv[s0:s1] = np.argmin(dist2, axis=1).astype(np.int32)
+    def _assign_nearest(p_arr: np.ndarray) -> np.ndarray:
+        pw = p_arr * w_scale[None, :]
+        inv_out = np.empty(n, dtype=np.int32)
+        chunk = 512
+        for s0 in range(0, n, chunk):
+            s1 = min(n, s0 + chunk)
+            diff = pts_w[s0:s1, None, :] - pw[None, :, :]
+            dist2 = np.sum(diff * diff, axis=2)
+            inv_out[s0:s1] = np.argmin(dist2, axis=1).astype(np.int32)
+        return inv_out
+
+    # 2 steps of area-weighted Lloyd refinement on non-anchor centers (idx >= 1),
+    # keeping Pure Black (0) strictly pinned.
+    inv = _assign_nearest(pal_arr)
+    for _ in range(2):
+        for k in range(1, n_pal):
+            m_k = inv == k
+            if np.any(m_k):
+                wk = w_arr[m_k]
+                pal_arr[k] = np.sum(pts[m_k] * wk[:, None], axis=0) / float(np.sum(wk))
+        inv = _assign_nearest(pal_arr)
 
     # Compact to actually used palette entries; keep Pure Black (idx 0) and Pure White (idx 1) pinned
     used_k = np.unique(inv)
     final_labs = np.zeros((len(used_k), 3), dtype=np.float32)
-    remap = np.full(len(pal_arr), -1, dtype=np.int32)
+    remap = np.full(n_pal, -1, dtype=np.int32)
     for new_i, old_k in enumerate(used_k.tolist()):
         remap[old_k] = new_i
-        if old_k in (0, 1):
-            final_labs[new_i] = pal_arr[old_k].astype(np.float32)
-        else:
-            m_k = inv == old_k
-            wk = fine_w[m_k]
-            wsum = float(np.sum(wk))
-            if wsum > 1e-6:
-                final_labs[new_i] = (np.sum(pts[m_k] * wk[:, None], axis=0) / wsum).astype(np.float32)
-            else:
-                final_labs[new_i] = pal_arr[old_k].astype(np.float32)
+        final_labs[new_i] = pal_arr[old_k].astype(np.float32)
 
     return remap[inv].astype(np.int32), final_labs
 
@@ -1104,6 +1108,7 @@ def build_disjoint_color_layer_2x(
     pal_grid = _prune_weak_heatmap_color_seams_2x(
         pal_grid, pal_labs, hm_alpha_2x, grad_band_mask_2x, bg_lab=bg_lab_vec,
         island_mask_2x=island_mask_2x, ridge_h_2x=rb_h_2x, ridge_v_2x=rb_v_2x,
+        ink_mask_2x=ink_mask_2x,
     )
 
     # Re-run speck assimilation after weak-seam pruning (BEFORE interlocking-finger opening)

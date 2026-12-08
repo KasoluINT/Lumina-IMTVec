@@ -512,6 +512,7 @@ def _prune_weak_heatmap_color_seams_2x(
     edge_weak: list[np.ndarray] = []
     edge_vweak: list[np.ndarray] = []
 
+    ink_guard = cv2.dilate(ink_mask_2x.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0 if ink_mask_2x is not None else None
     ca_h, cb_h = cc[:, :-1], cc[:, 1:]
     df_h = (ca_h != cb_h) & (ca_h > 0) & (cb_h > 0)
     if np.any(df_h):
@@ -519,7 +520,7 @@ def _prune_weak_heatmap_color_seams_2x(
         v_h = np.maximum(ca_h[df_h], cb_h[df_h]).astype(np.int64)
         hm_h = np.maximum(hm_v_dir[:, :-1][df_h], hm_v_dir[:, 1:][df_h])
         hm3_h = np.maximum(hm_max3[:, :-1][df_h], hm_max3[:, 1:][df_h])
-        not_ink_h = ~(ink_mask_2x[:, :-1][df_h] | ink_mask_2x[:, 1:][df_h]) if ink_mask_2x is not None else True
+        not_ink_h = ~(ink_guard[:, :-1][df_h] | ink_guard[:, 1:][df_h]) if ink_guard is not None else True
         edge_keys.append((u_h << 32) | v_h)
         edge_weak.append((hm_h < 0.76) & not_ink_h)
         edge_vweak.append((hm3_h < 0.50) & not_ink_h)
@@ -531,7 +532,7 @@ def _prune_weak_heatmap_color_seams_2x(
         v_v = np.maximum(ca_v[df_v], cb_v[df_v]).astype(np.int64)
         hm_v = np.maximum(hm_h_dir[:-1, :][df_v], hm_h_dir[1:, :][df_v])
         hm3_v = np.maximum(hm_max3[:-1, :][df_v], hm_max3[1:, :][df_v])
-        not_ink_v = ~(ink_mask_2x[:-1, :][df_v] | ink_mask_2x[1:, :][df_v]) if ink_mask_2x is not None else True
+        not_ink_v = ~(ink_guard[:-1, :][df_v] | ink_guard[1:, :][df_v]) if ink_guard is not None else True
         edge_keys.append((u_v << 32) | v_v)
         edge_weak.append((hm_v < 0.76) & not_ink_v)
         edge_vweak.append((hm3_v < 0.50) & not_ink_v)
@@ -605,10 +606,9 @@ def _prune_weak_heatmap_color_seams_2x(
                     continue
 
                 if (
-                    (wc >= 4 and w_frac >= 0.14 and de_l < 0.115 and de_w < 0.145)
-                    or (vwc >= 5 and de_c < 0.052 and de_l < 0.095)
-                    or (wc >= 14 and de_c < 0.048 and de_l < 0.085)
-                    or (min_a < 400 and w_frac >= 0.14 and de_l < 0.085 and de_w < 0.095)
+                    (wc >= 6 and w_frac >= 0.45 and de_l < 0.085 and de_w < 0.095 and de_c < 0.036)
+                    or (vwc >= 8 and w_frac >= 0.35 and de_c < 0.034 and de_l < 0.075)
+                    or (min_a < 320 and w_frac >= 0.35 and de_l < 0.075 and de_w < 0.085)
                 ):
                     sm_r, lg_r = (ra, rb) if areas[ra] <= areas[rb] else (rb, ra)
                     score = (float(wc + 2 * vwc), -de_w, lg_r)

@@ -45,8 +45,8 @@ OUT_DIR.mkdir(parents=True, exist_ok=True)
 NS_SVG = "http://www.w3.org/2000/svg"
 ET.register_namespace("", NS_SVG)
 
-VERSION = "4.5.4"
-RELEASE_VERSION = "2.1.4"
+VERSION = "4.5.5"
+RELEASE_VERSION = "2.1.5"
 GITHUB_REPO = "KasoluINT/Lumina-IMTVec"
 _UPDATE_CACHE_TTL = 600.0
 _update_cache_lock = threading.Lock()
