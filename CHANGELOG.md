@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.0.1] - 2026-12-08 — Stage-1 V4 Low-Contrast Hairline & Colored Lineart Protection
+- **Stage-1 V4 Thin Colored Lineart Protection (`core/deblur_quant.py`)**:
+  - Restores strictly darker `1.0–1.5 px` pastel hair-strand and colored lineart ridges (`v4.ink_center >= 0.38`) that AA unmixing previously brightened/fragmented, while leaving monotonic wide Gaussian blur ramps untouched.
+  - Protects continuous V4 thin line spines (`mean_ic >= 0.36`, `area >= 10 @ 2x`, darker than adjacent fill) from colinear sliver splitting and rate-distortion merging, eliminating broken pale-gray/brown hair outlines on white-haired anime illustrations (`+0.79~0.85 dB` on Issue #2, `+0.27 dB` on `回归1.jpg`, zero regression on Calibration Probe & `12.jpg`).
+- **Windows Launcher Fix**: Strict CRLF line endings and `if not errorlevel 1` guards in `start_webui.bat`.
+
+---
+
 ## [3.0.0] - 2026-12-08 — Subpixel-Vec Major Architecture Upgrade
 
 ### Major Architecture Overhaul (`Lumina-IMTVec · Subpixel-Vec`)

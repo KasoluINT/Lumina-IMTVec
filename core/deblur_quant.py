@@ -105,6 +105,7 @@ def unmix_aa_edges_2x(
     tx_2x: np.ndarray,
     ty_2x: np.ndarray,
     *,
+    ink_center_2x: np.ndarray | None = None,
     iters: int = 2,
 ) -> np.ndarray:
     """Non-shifting monotonic multi-scale colinear AA/blur unmixer along Stage 1 V4 normal.
@@ -212,6 +213,23 @@ def unmix_aa_edges_2x(
         snap_p = is_aa & (alpha_src >= 0.50)
         snap_n = is_aa & (alpha_src < 0.50)
         img = np.where(snap_p[:, :, None], c_p, np.where(snap_n[:, :, None], c_n, img))
+
+    # Restore strictly darker thin colored lineart ridges (e.g. 1-1.5 px pastel hair outlines)
+    # that AA unmixing accidentally brightened/erased, without touching monotonic wide blur ramps!
+    if ink_center_2x is not None:
+        iy_p2 = np.clip(np.rint(yy + 2.0 * ny).astype(np.intp), 0, h2 - 1)
+        ix_p2 = np.clip(np.rint(xx + 2.0 * nx).astype(np.intp), 0, w2 - 1)
+        iy_n2 = np.clip(np.rint(yy - 2.0 * ny).astype(np.intp), 0, h2 - 1)
+        ix_n2 = np.clip(np.rint(xx - 2.0 * nx).astype(np.intp), 0, w2 - 1)
+        g_clean = 0.2126 * img[:, :, 0] + 0.7152 * img[:, :, 1] + 0.0722 * img[:, :, 2]
+        g_nb_mean = 0.5 * (gray[iy_p2, ix_p2] + gray[iy_n2, ix_n2])
+        is_erased_ridge = (
+            (ink_center_2x >= 0.38)
+            & (g_clean > gray + (7.0 / 255.0))
+            & (gray < g_nb_mean - (4.5 / 255.0))
+        )
+        if np.any(is_erased_ridge):
+            img = np.where(is_erased_ridge[:, :, None], src_f, img)
 
     return np.clip(np.rint(img * 255.0), 0, 255).astype(np.uint8)
 
@@ -382,6 +400,7 @@ def _collapse_colinear_aa_sandwiches_2x(
     pal_lin: np.ndarray,
     sr_lin_2x: np.ndarray,
     *,
+    ink_center_2x: np.ndarray | None = None,
     n_passes: int = 2,
 ) -> np.ndarray:
     """Strictly 1-px (horizontal, vertical, diagonal) colinear AA sandwich eliminator.
@@ -416,6 +435,11 @@ def _collapse_colinear_aa_sandwiches_2x(
         proj = ca + np.clip(alpha, 0.0, 1.0)[:, None] * v
         perp2 = np.sum((cc - proj) ** 2, axis=1)
         is_aa = (v2 >= 0.010) & (alpha > 0.10) & (alpha < 0.90) & (perp2 <= 0.07 * v2)
+        if ink_center_2x is not None:
+            ic_c = ink_center_2x[y0:y1, x0:x1][cy, cx]
+            ic_a = ink_center_2x[y0 - dy : y1 - dy, x0 - dx : x1 - dx][cy, cx]
+            ic_b = ink_center_2x[y0 + dy : y1 + dy, x0 + dx : x1 + dx][cy, cx]
+            is_aa &= ~((ic_c >= 0.30) & (ic_c >= np.maximum(ic_a, ic_b) - 0.02))
         if not np.any(is_aa):
             return out
         cy_a = cy[is_aa]
@@ -564,6 +588,7 @@ def _split_thin_colinear_slivers_rag(
     pal_lin: np.ndarray,
     sr_lin_2x: np.ndarray,
     *,
+    ink_center_2x: np.ndarray | None = None,
     max_area: int = 320,
     max_thickness_ratio: float = 1.25,
 ) -> tuple[np.ndarray, bool]:
@@ -618,6 +643,10 @@ def _split_thin_colinear_slivers_rag(
         & (areas[nb1] > areas[cand_r])
         & (areas[nb2] > areas[cand_r])
     )
+    if ink_center_2x is not None:
+        mean_ic = np.bincount(cc.ravel(), weights=ink_center_2x.ravel(), minlength=n_reg) / np.maximum(areas, 1)
+        is_line_spine = (mean_ic[cand_r] >= 0.36) & (mean_ic[cand_r] > np.maximum(mean_ic[nb1], mean_ic[nb2]) + 0.08)
+        ok_topo &= ~is_line_spine
     if not np.any(ok_topo):
         return grid, False
 
@@ -680,6 +709,7 @@ def _rate_distortion_rag_merge_2x(
     pal_labs: np.ndarray,
     bnd_2x: np.ndarray,
     *,
+    ink_center_2x: np.ndarray | None = None,
     rd_scale: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Principled Rate-Distortion Region-Adjacency Graph (RAG) merging.
@@ -708,6 +738,11 @@ def _rate_distortion_rag_merge_2x(
         reg_pal = np.zeros(n_reg, dtype=np.int32)
         reg_pal[cc.ravel()] = cur_grid.ravel()
         mean_bnd = np.bincount(cc.ravel(), weights=bnd_2x.ravel(), minlength=n_reg) / np.maximum(areas, 1)
+        mean_ic = (
+            (np.bincount(cc.ravel(), weights=ink_center_2x.ravel(), minlength=n_reg) / np.maximum(areas, 1))
+            if ink_center_2x is not None
+            else None
+        )
 
         ea, eb, ew, _ = _rag_extract_edges(cc, n_reg)
         if len(ea) == 0:
@@ -755,6 +790,17 @@ def _rate_distortion_rag_merge_2x(
         # Smooth adaptive RD budget based on neural boundary confidence
         t_b = np.clip((b_r - 0.18) / 0.22, 0.0, 1.0)
         budget = ((4.5 * (1.0 - t_b) + 1.15 * t_b) * float(rd_scale)).astype(np.float32)
+
+        if mean_ic is not None:
+            l_r = pal_labs[reg_pal[r_ids], 0]
+            l_nb = pal_labs[reg_pal[nb_ids], 0]
+            is_dark_line = (
+                (mean_ic[r_ids] >= 0.36)
+                & (mean_ic[r_ids] > mean_ic[nb_ids] + 0.10)
+                & (l_r < l_nb - 0.020)
+                & (a_r >= 10)
+            )
+            budget = np.where(is_dark_line, np.float32(0.20 * float(rd_scale)), budget)
 
         # Merge if within RD budget OR microscopic sub-pixel dust (`area <= 2 @ 2x`, i.e. <= 0.5 px^2 @ 1x)
         max_a_merge = np.where(b_r < 0.18, 650, 400)
@@ -1045,6 +1091,11 @@ def segment_unified_planar_2x(
     """
     h2, w2 = sr_2x.shape[:2]
     bnd_2x = cv2.resize(v4.boundary.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
+    ic_2x = (
+        cv2.resize(v4.ink_center.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
+        if getattr(v4, "ink_center", None) is not None
+        else None
+    )
     tx_2x = cv2.resize(v4.tx.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
     ty_2x = cv2.resize(v4.ty.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
 
@@ -1052,7 +1103,7 @@ def segment_unified_planar_2x(
     sr_base = _diffuse_gradient_interiors_2x(sr_2x, bnd_2x, n_iters_half=18, n_iters_1x=10, sigma_b=0.14, sigma_c=0.085)
 
     if unmix_iters > 0:
-        sr_clean = unmix_aa_edges_2x(sr_base, bnd_2x, tx_2x, ty_2x, iters=unmix_iters)
+        sr_clean = unmix_aa_edges_2x(sr_base, bnd_2x, tx_2x, ty_2x, ink_center_2x=ic_2x, iters=unmix_iters)
     else:
         sr_clean = sr_base
 
@@ -1076,14 +1127,18 @@ def segment_unified_planar_2x(
         grid, plab_2x, pal_labs, bnd_2x, cw=2.4, lam_flat=0.0075, lam_edge=0.0007, n_iters=4,
     )
 
-    # Step 5a: Vectorized RAG thin colinear AA-sliver split (2 passes, anchored to original sr_2x!)
+    # Step 5a: Vectorized RAG thin colinear AA-sliver split (2 passes, protects V4 thin lineart spines!)
     for _ in range(2):
-        grid, changed = _split_thin_colinear_slivers_rag(grid, pal_srgb, sr_srgb_2x, max_area=320, max_thickness_ratio=1.25)
+        grid, changed = _split_thin_colinear_slivers_rag(
+            grid, pal_srgb, sr_srgb_2x, ink_center_2x=ic_2x, max_area=320, max_thickness_ratio=1.25,
+        )
         if not changed:
             break
 
-    # Step 5b: Principled Rate-Distortion RAG merge (preserves every micro-pupil & hairline!)
-    reg_2x, reg_pal = _rate_distortion_rag_merge_2x(grid, pal_labs, bnd_2x, rd_scale=rd_scale)
+    # Step 5b: Principled Rate-Distortion RAG merge (protects low-contrast colored hairlines & micro-pupils!)
+    reg_2x, reg_pal = _rate_distortion_rag_merge_2x(
+        grid, pal_labs, bnd_2x, ink_center_2x=ic_2x, rd_scale=rd_scale,
+    )
 
     # Step 6: Per-Gradient-Domain Step Cap / Ultra Sub-Stratification (`低3阶 / 中5阶 / 高8阶 / 极致14阶`)
     reg_2x, reg_pal, pal_hexes = _enforce_gradient_step_cap_2x(

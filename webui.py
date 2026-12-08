@@ -1,4 +1,4 @@
-"""Lumina-IMTVec · Subpixel-Vec Studio v3.0.0 WebUI Server (`python -B webui.py --port 8092`).
+"""Lumina-IMTVec · Subpixel-Vec Studio v3.0.1 WebUI Server (`python -B webui.py --port 8092`).
 
 Zero-framework multithreaded HTTP server built on Python standard library `ThreadingHTTPServer`:
   - 4 Color Tiers (`low` 低 / `medium` 中 / `high` 高 / `ultra` 极致)
@@ -46,7 +46,7 @@ OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 PARENT_PROJECT = "Lumina-IMTVec"
 SUBPROJECT_NAME = "Lumina-Subpixel-Vec"
-RELEASE_VERSION = "3.0.0"
+RELEASE_VERSION = "3.0.1"
 GITHUB_REPO = "KasoluINT/Lumina-IMTVec"
 
 _UPDATE_CACHE_TTL = 600.0
