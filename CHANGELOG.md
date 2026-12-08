@@ -1,19 +1,31 @@
 # Changelog
 
-## [2.0.0] - 2026-12-06 — Next-Gen 25-ch Neural Field & Zero-Overlap Planar Half-Edge Engine
+## [3.0.0] - 2026-12-08 — Subpixel-Vec Major Architecture Upgrade
 
-### Major Architecture Upgrade (Full Replacement of v1.1.x)
-- **25-Channel Structured Neural Field (`BoundaryContourNetV4`)**: Replaces 8 separate legacy segmentation/line models with a unified 25-channel ONNX neural field predicting boundary probability, 8-bin orientation ridges, sub-pixel normal offsets `(dx, dy)`, curvature vector `(kx, ky)`, `C0`/`G1`/`Junction` typed nodes, and dedicated 4-channel `head_ink` (`ink_cov`, `ink_edge`, `ink_center`, `ink_half_w`), paired with a lightweight Stage-2 thin-line center refiner (`heatmap_refiner_stage2.onnx`).
-- **Zero-Overlap Shared Half-Edge Planar Topology**: Layer-1 color compartments share exact half-edge Cubic Bézier boundaries (`color_overlap_area_px2 == 0.0`), guaranteeing print-ready gapless vector geometry for `Lumina-Layers` / `lumina_svg_core`.
-- **Optional C++ Accelerator + 100% Pure-Python Fallback**: Native `fast_ops_cpp` for high-speed desktop execution with full parity pure-Python fallback (`LBVEC_USE_CPP=0`, zero PyTorch dependency).
+### Major Architecture Overhaul (`Lumina-IMTVec · Subpixel-Vec`)
+- **Unified Single-Layer Subpixel Shared-Boundary Engine**: Completely replaces v2.x dual-layer ink-extraction/skeletonization with a clean unified planar engine driven **solely by Stage-1 V4 CNN (`boundary_contour_v4.onnx`) + Real-CUGAN preprocessing** (no Stage-2 refiner, no ink width clamping).
+- **4 Per-Region Gradient Stratification Tiers (`低 / 中 / 高 / 极致`)**: Directly caps or sub-stratifies each V4-interior smooth gradient domain to `≤3` (`low`), `≤5` (`medium`), `≤8` (`high`), or `≤14` (`ultra`, 1D color-PCA micro-banding) steps, and controls SVG gradient stop density (`3 / 5 / 7 / 12` stops).
+- **Dual Gradient Output Modes**:
+  - `solid`: Pure flat `<path fill="#...">` with two-scale pyramid V4-boundary-blocked anisotropic diffusion and silky soft-contour fairing (100% compatible with 3D multi-color / flat-layer pipelines).
+  - `svg_gradient`: Dome-first concentric elliptical `<radialGradient>` + O(1) linear-field RAG merging + standard SVG 1.1 multi-stop `<linearGradient>` and PCA-oriented elliptical `<radialGradient>`.
+- **Cross-Browser Seam-Free Rendering (`gap_filler_width=1.0`)**: Underlay anti-aliasing gap-filler layer eliminates hairline cracks in Electron/WebView/Chromium/Safari/resvg without altering line width, paired with instant 1-click pure-fill (`gap_filler_width=0.0`) export.
+- **Portable Baseline x86-64 C++17 Accelerator (`_subpixel_accel_cpp.dll`)**: Compiles with `-target x86_64-windows-gnu -mcpu=x86_64 -O3 -std=c++17` (zero AVX/SIGILL crashes), accelerating Potts MRF, anisotropic diffusion, planar graph + subpixel iso-pull + coupled T-junction relaxation (`~15×` faster), and batch `L/A/Q/C` multi-primitive fitting (`~37×` faster), with automatic pure-Python fallback.
+- **Redesigned Modern WebUI & CLI (`webui.py`, `index.html`, `cli.py`)**: Refreshed Obsidian-Slate Studio interface with true-vector 400%+ zoom, split-curtain comparison, shared-topology cyan wireframe view, clipboard `Ctrl+V` upload, persistent history, smart zero-redownload `start_webui.bat`, and non-blocking GitHub release notifier.
+- **Unified Brand Naming**: Parent brand unified under `Lumina-IMTVec` across both v3.0 `Subpixel-Vec Studio` and legacy v2.1.5 `Bezier-Vec Studio`.
 
-### Core Quality & Geometry Fixes
-- **Continuous Thin Anti-Aliased Hairlines**: Stage-1/Stage-2 centerline fusion, two-sided dark-valley support, and colinear endpoint gap healing eliminate periodic AA breaks on sub-pixel diagonal strokes.
-- **Anti-Chroma-Bleed Ink Color Recovery**: Orthogonal-projection color-valley detector (`d_seg`) suppresses false colored-edge ink slivers on anti-aliased step edges, strips pastel background bleed from neutral hairlines, and isolates low-chroma ink clustering from vivid colored strokes.
-- **50% sRGB AA Rim Calibration**: Relaxes confirmed-ink 1-px AA rim luminance gating (`L <= 0.66 & trough_med >= 0.08`) to eliminate ~0.5 px stroke shrinkage (`B_t4_color_bg`: PSNR `+2.88 dB`, median path error `0.43 -> 0.27 px`).
-- **Zero Cross-Boundary Triangular Spills**: Guarded bevel-tip seam extension (`raw_ink` barrier + whole-cone color-error veto) completely eliminates straight-edged triangular color spills across curved rainbow stripes.
-- **Dark-Background Bright-Ridge & Canvas Lock**: Cleanly extracts white/bright thin lines on dark backgrounds while locking empty dark canvas regions out of `layer="ink"`.
-- **Security & Compliance**: Explicitly calls `onnxruntime.disable_telemetry_events()`, removes `nvidia-smi` & external debug write hooks, upgrades `Pillow >= 13.0.0` (`GHSA-wqgw-9xfh-qf2g`), and ships 5 self-contained ONNX models (`~14.8 MB` total, down from `37.7 MB`).
+---
 
-## [1.1.1] - 2026-11-28
-- 3-pass head-ROI semantic zoom, color-guided boundary closure, and compact hair guard.
+## [2.1.5] - 2026-12-07
+- Weak-area-weighted uniform palette (pinning Pure Black only) & strict cross-ink Stage 8 seam guard.
+
+## [2.1.4] - 2026-12-06
+- Uniform-spectrum palette, per-ribbon ink sampling, and non-blocking GitHub `/api/check_update` notifier.
+
+## [2.1.3] - 2026-12-06
+- Portable baseline x86-64 C++ DLL (`-mcpu=x86_64`) & Windows DirectML GPU acceleration (`onnxruntime-directml`).
+
+## [2.1.2] - 2026-12-06
+- No-PyTorch `nn.Module` fallback, `resvg-py`, and self-bootstrapping `start_webui.bat`.
+
+## [2.0.0] - 2026-12-06
+- 25-ch/26-ch neural field & zero-overlap planar half-edge dual-layer Cubic Bézier engine (preserved on `legacy-v2` branch & tag `v2.1.5`).

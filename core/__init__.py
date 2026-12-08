@@ -1,1 +1,1 @@
-"""Lumina-Bezier-Vec clean-slate cubic Bézier & neural line-field vectorization core."""
+"""Lumina-Subpixel-Vec: Stage 1 V4 CNN + Preprocessing guided subpixel shared-boundary planar vectorizer."""
