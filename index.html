@@ -772,7 +772,7 @@ details.adv summary {
         <div class="brand-top">
           <span class="parent-tag">Lumina-IMTVec</span>
           <h1>Subpixel-Vec Studio</h1>
-          <span class="ver-pill" id="verPill">v3.0.1</span>
+          <span class="ver-pill" id="verPill">v3.0.2</span>
         </div>
         <div class="brand-sub">一阶 V4 神经边界引导 · 亚像素共享边界平面拟合 · L/A/Q/C 多图元 + 椭圆径向渐变引擎</div>
       </div>
@@ -1025,7 +1025,7 @@ $('themeBtn').onclick = () => {
 
 // Server info + remote GitHub update check
 fetch('/api/info').then(r => r.json()).then(info => {
-  $('verPill').textContent = 'v' + (info.release_version || '3.0.1');
+  $('verPill').textContent = 'v' + (info.release_version || '3.0.2');
   const cpp = $('cppChip');
   if (info.cpp_available) {
     cpp.classList.add('ok');
@@ -1191,11 +1191,13 @@ function updateCanvasTransform() {
   if (state.view === 'split') {
     $('layerOverlay').hidden = false;
     $('curtainLine').hidden = false;
+    $('imgBase').style.clipPath = `inset(0 ${(1 - state.curtain) * 100}% 0 0)`;
     $('layerOverlay').style.clipPath = `inset(0 0 0 ${state.curtain * 100}%)`;
     $('curtainLine').style.left = `${cx}px`;
     $('badgeLeft').hidden = false;
     $('badgeRight').hidden = false;
   } else {
+    $('imgBase').style.clipPath = '';
     $('layerOverlay').hidden = true;
     $('curtainLine').hidden = true;
     $('badgeLeft').hidden = true;

@@ -209,8 +209,9 @@ def _stage_a_chroma_debleed_1x(rgb: np.ndarray, strength: float = 1.0) -> np.nda
     return oklab_to_srgb_u8(out_lab)
 
 
-def _get_ort_session(onnx_path: Path):
-    key = str(onnx_path.resolve())
+def _get_ort_session(onnx_path: Path, *, force_cpu: bool = False):
+    use_cpu = bool(force_cpu) or (os.environ.get("LUMINA_FORCE_CPU", "").strip() in ("1", "true", "yes"))
+    key = f"{onnx_path.resolve()}|cpu={int(use_cpu)}"
     with _SESS_LOCK:
         if key in _SESS_CACHE:
             return _SESS_CACHE[key]
@@ -220,15 +221,21 @@ def _get_ort_session(onnx_path: Path):
             ort.disable_telemetry_events()
 
         so = ort.SessionOptions()
+        so.enable_mem_pattern = False
+        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         n_cpu = os.cpu_count() or 8
         so.intra_op_num_threads = max(2, min(12, n_cpu))
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        force_cpu = os.environ.get("LUMINA_FORCE_CPU", "").strip() in ("1", "true", "yes")
         avail = ort.get_available_providers()
-        provs = ["CPUExecutionProvider"] if force_cpu else [p for p in ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider") if p in avail]
-        if not provs:
+        # Exclude DmlExecutionProvider: DirectML miscompiles Real-CUGAN opset-17 ConvTranspose/Pad/Cast
+        # graphs into blue/purple corrupted tiles; CUDA (when available) and CPU are bit-accurate.
+        if use_cpu:
             provs = ["CPUExecutionProvider"]
-        sess = ort.InferenceSession(key, sess_options=so, providers=provs)
+        else:
+            provs = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider") if p in avail]
+            if not provs:
+                provs = ["CPUExecutionProvider"]
+        sess = ort.InferenceSession(str(onnx_path.resolve()), sess_options=so, providers=provs)
         _SESS_CACHE[key] = sess
         return sess
 
@@ -241,9 +248,10 @@ def _run_realcugan_tiled_2x(
     tile: int = 256,
     pad: int = 18,
     progress_cb: Callable[[float], None] | None = None,
+    _force_cpu: bool = False,
 ) -> np.ndarray:
-    """Overlap-cropped tiled `2×` Real-CUGAN ONNX inference with zero tile-boundary seams."""
-    sess = _get_ort_session(onnx_path)
+    """Overlap-cropped tiled `2×` Real-CUGAN ONNX inference with zero tile-boundary seams & sanity guard."""
+    sess = _get_ort_session(onnx_path, force_cpu=_force_cpu)
     in_name = sess.get_inputs()[0].name
     has_alpha = any(inp.name == "alpha" for inp in sess.get_inputs())
     alpha_arr = np.array(alpha, dtype=np.float32)
@@ -274,7 +282,11 @@ def _run_realcugan_tiled_2x(
             feed: dict[str, object] = {in_name: x_in}
             if has_alpha:
                 feed["alpha"] = alpha_arr
-            sr_patch = sess.run(None, feed)[0][0].transpose(1, 2, 0)
+            raw_patch = sess.run(None, feed)[0][0].transpose(1, 2, 0)
+            if raw_patch.dtype != np.uint8:
+                sr_patch = np.clip(np.rint(raw_patch), 0, 255).astype(np.uint8)
+            else:
+                sr_patch = raw_patch
 
             sy0 = (y0 - py0) * 2
             sy1 = sy0 + (y1 - y0) * 2
@@ -285,6 +297,16 @@ def _run_realcugan_tiled_2x(
             done_tiles += 1
             if progress_cb is not None:
                 progress_cb(done_tiles / float(tot_tiles))
+
+    # Runtime sanity check: catch any exotic GPU/driver miscompilation (normal SR MAE is ~1..8/255)
+    check_1x = cv2.resize(out, (w, h), interpolation=cv2.INTER_AREA)
+    mae = float(np.mean(np.abs(check_1x.astype(np.float32) - rgb.astype(np.float32))))
+    if not np.isfinite(mae) or mae > 28.0:
+        if not _force_cpu and sess.get_providers()[0] != "CPUExecutionProvider":
+            return _run_realcugan_tiled_2x(
+                rgb, onnx_path, alpha=alpha, tile=tile, pad=pad, progress_cb=progress_cb, _force_cpu=True,
+            )
+        return cv2.resize(rgb, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC)
 
     return out
 

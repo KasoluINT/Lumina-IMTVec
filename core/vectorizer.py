@@ -97,6 +97,7 @@ class SubpixelVectorResult:
     n_linear_grads: int = 0
     n_radial_grads: int = 0
     cpp_accelerated: bool = False
+    has_transparency: bool = False
 
 
 def resolve_tier_params(
@@ -158,14 +159,48 @@ def vectorize_image_subpixel(
 
     _prog(0.04, "读取图像与原图预处理...")
     img_p = Path(image_path)
+    alpha_1x: np.ndarray | None = None
     with Image.open(img_p) as im:
         if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
             rgba = im.convert("RGBA")
-            bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-            rgb = np.asarray(Image.alpha_composite(bg, rgba).convert("RGB"), dtype=np.uint8)
+            rgba_arr = np.asarray(rgba, dtype=np.uint8)
+            a_ch = rgba_arr[:, :, 3]
+            if bool(np.any(a_ch < 128)):
+                alpha_1x = a_ch
+                bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                rgb = np.asarray(Image.alpha_composite(bg, rgba).convert("RGB"), dtype=np.uint8)
+            else:
+                rgb = rgba_arr[:, :, :3].copy()
         else:
             rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
     h, w = rgb.shape[:2]
+
+    trans_2x: np.ndarray | None = None
+    if alpha_1x is not None:
+        alpha_2x = cv2.resize(alpha_1x, (w * 2, h * 2), interpolation=cv2.INTER_LINEAR)
+        trans_2x = alpha_2x < 128
+        if bool(np.all(trans_2x)):
+            empty_svg = (
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">\n'
+                "</svg>"
+            )
+            return SubpixelVectorResult(
+                svg_text=empty_svg,
+                width=w,
+                height=h,
+                n_regions=0,
+                n_chains=0,
+                n_colors=0,
+                cmd_counts={},
+                preprocess_used="off",
+                patina_score=0.0,
+                seconds=time.perf_counter() - t0,
+                color_tier=str(tier["tier_key"]),
+                gradient_mode=gmode,
+                gap_filler_width=max(0.0, float(gap_filler_width)),
+                has_transparency=True,
+            )
 
     # 1. Image Preprocessing (`core/preprocess.py`) -> clean 1x + clean 2x
     prep = preprocess_patina_image(rgb, mode=preprocess_mode)
@@ -174,11 +209,17 @@ def vectorize_image_subpixel(
         sr_2x = prep.sr_2x
     else:
         sr_2x = cv2.resize(clean_1x, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC)
+    h2, w2 = sr_2x.shape[:2]
 
     # 2. Stage 1 V4 CNN ONLY (NO Stage 2 refiner!)
     _prog(0.24, "推理一阶 V4 神经边界与角点场...")
     onnx_p = v4_onnx_path or DEFAULT_V4_ONNX
     v4 = infer_v4_field_onnx(clean_1x, onnx_path=onnx_p)
+    if alpha_1x is not None:
+        trans_1x = (alpha_1x < 128).astype(np.uint8)
+        k3 = np.ones((3, 3), dtype=np.uint8)
+        sil_edge = (cv2.dilate(trans_1x, k3) != cv2.erode(trans_1x, k3)).astype(np.float32)
+        v4.boundary = np.maximum(v4.boundary, sil_edge * 0.96)
 
     # 3. Unified Single-Layer AA-Unmixed Planar Segmentation (no ink layer!)
     _prog(0.46, f"渐变扩散去噪与 {tier['label']} 档分阶（单区 ≤{eff_max_steps} 阶）...")
@@ -193,6 +234,24 @@ def vectorize_image_subpixel(
         subdivide_gradients=(eff_max_steps >= 10 and gmode == "solid"),
     )
 
+    # Isolate transparent exterior/holes cleanly before gradient merging & planar graph extraction
+    trans_rids: set[int] = set()
+    if trans_2x is not None and bool(np.any(trans_2x)):
+        bg_pal_idx = len(pal_hexes)
+        pal_hexes = list(pal_hexes) + ["#ffffff"]
+        bg_rid_raw = int(reg_2x.max()) + 1
+        reg_2x = np.where(trans_2x, bg_rid_raw, reg_2x).astype(np.int32)
+        uniq_r, inv_r = np.unique(reg_2x, return_inverse=True)
+        reg_2x = inv_r.reshape(h2, w2).astype(np.int32)
+        new_reg_pal = np.empty(len(uniq_r), dtype=np.int32)
+        for new_id, old_id in enumerate(uniq_r.tolist()):
+            if old_id == bg_rid_raw:
+                new_reg_pal[new_id] = bg_pal_idx
+                trans_rids.add(new_id)
+            else:
+                new_reg_pal[new_id] = int(reg_pal[old_id])
+        reg_pal = new_reg_pal
+
     pal_rgbs = np.array(
         [[int(hx[1:3], 16), int(hx[3:5], 16), int(hx[5:7], 16)] for hx in pal_hexes],
         dtype=np.uint8,
@@ -204,11 +263,17 @@ def vectorize_image_subpixel(
     radial_hints: set[int] = set()
     if gmode == "svg_gradient":
         _prog(0.60, "合并软渐变域并拟合线性/椭圆径向渐变...")
-        h2, w2 = sr_2x.shape[:2]
         bnd_2x = cv2.resize(v4.boundary.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
+        if trans_2x is not None:
+            bnd_2x = np.where(trans_2x, 1.0, bnd_2x)
         reg_2x, reg_pal, radial_hints = merge_gradient_regions_2x(
             reg_2x, reg_pal, pal_plab, sr_clean_2x, bnd_2x, max_grad_rmse=eff_grad_rmse,
         )
+        if trans_2x is not None:
+            n_cur = int(reg_2x.max()) + 1
+            tot_cnt = np.bincount(reg_2x.ravel(), minlength=n_cur)
+            t_cnt = np.bincount(reg_2x[trans_2x].ravel(), minlength=n_cur)
+            trans_rids = {int(r) for r in range(n_cur) if tot_cnt[r] > 0 and t_cnt[r] > 0.5 * tot_cnt[r]}
 
     reg_gray = pal_gray[reg_pal]
     reg_plab = pal_plab[reg_pal]
@@ -260,10 +325,13 @@ def vectorize_image_subpixel(
 
     defs_lines: list[str] = []
     region_paths: list[tuple[str, str]] = []
+    used_colors: set[str] = set()
     n_lin_g = 0
     n_rad_g = 0
 
     for rid in reg_order:
+        if rid in trans_rids:
+            continue
         loops = graph.region_loops[rid]
         if not loops:
             continue
@@ -286,10 +354,15 @@ def vectorize_image_subpixel(
                 fill_attr = build_svg_defs_and_fill_attr(rid, sp, defs_lines)
                 if sp.kind == "linear" and fill_attr.startswith("url("):
                     n_lin_g += 1
+                    used_colors.add(sp.solid_hex.lower())
                 elif sp.kind in ("radial", "radial_ellip") and fill_attr.startswith("url("):
                     n_rad_g += 1
+                    used_colors.add(sp.solid_hex.lower())
+                else:
+                    used_colors.add(fill_attr.lower())
             else:
                 fill_attr = pal_hexes[int(reg_pal[rid])]
+                used_colors.add(fill_attr.lower())
             region_paths.append((fill_attr, " ".join(subpaths)))
 
     # 7. Serialize Clean SVG (optional underlay gap-filler eliminates WebView/Chromium AA hairline seams!)
@@ -328,7 +401,7 @@ def vectorize_image_subpixel(
         height=h,
         n_regions=len(region_paths),
         n_chains=len(graph.chains),
-        n_colors=len(pal_hexes),
+        n_colors=len(used_colors) if used_colors else len(pal_hexes),
         cmd_counts=dict(cmd_counter),
         preprocess_used=prep.effective_mode,
         patina_score=float(prep.patina_score),
@@ -339,4 +412,5 @@ def vectorize_image_subpixel(
         n_linear_grads=n_lin_g,
         n_radial_grads=n_rad_g,
         cpp_accelerated=cpp_used,
+        has_transparency=bool(trans_rids),
     )

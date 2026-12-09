@@ -1,4 +1,4 @@
-"""Unit & contract tests for Lumina-IMTVec · Subpixel-Vec v3.0.0."""
+"""Unit & contract tests for Lumina-IMTVec · Subpixel-Vec v3.0.2."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -100,8 +100,34 @@ def test_four_tiers_and_dual_gradient_modes() -> None:
         print(f"[TESTS PASS] solid={ {k: round(v, 2) for k, v in psnrs_solid.items()} } | svg_grad={psnr_g:.2f} dB (lin={res_g.n_linear_grads}, rad={res_g.n_radial_grads})")
 
 
+def test_rgba_transparency_preservation() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        p_rgba = Path(td) / "donut_rgba.png"
+        h, w = 220, 220
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        dist = np.hypot(xx - 110.0, yy - 110.0)
+        body = (dist <= 78.0) & (dist >= 26.0)
+        rgba[body] = (230, 120, 165, 255)
+        ring = (dist >= 72.0) & (dist <= 78.0)
+        rgba[ring] = (30, 24, 36, 255)
+        Image.fromarray(rgba, mode="RGBA").save(p_rgba)
+
+        for gmode in ("solid", "svg_gradient"):
+            res = vectorize_image_subpixel(
+                p_rgba, color_tier="high", preprocess_mode="off", gap_filler_width=1.0, gradient_mode=gmode,
+            )
+            assert res.has_transparency is True
+            ren = render_svg_rgba(res.svg_text, w, h)
+            assert int(ren[5, 5, 3]) == 0, f"Exterior corner must stay transparent in {gmode}"
+            assert int(ren[110, 110, 3]) == 0, f"Interior donut hole must stay transparent in {gmode}"
+            assert int(ren[110, 160, 3]) == 255, f"Opaque ring body must stay opaque in {gmode}"
+        print("[TESTS PASS] RGBA transparency (exterior + interior hole) preserved in solid & svg_gradient")
+
+
 if __name__ == "__main__":
     test_primitive_exact_reversal()
     test_cpp_available()
     test_four_tiers_and_dual_gradient_modes()
-    print("ALL SUBPIXEL-VEC v3.0.0 CONTRACT TESTS PASSED!")
+    test_rgba_transparency_preservation()
+    print("ALL SUBPIXEL-VEC v3.0.2 CONTRACT TESTS PASSED!")

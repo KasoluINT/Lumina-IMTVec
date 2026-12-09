@@ -1,4 +1,4 @@
-"""Lumina-IMTVec · Subpixel-Vec v3.0.1 Command-Line Interface."""
+"""Lumina-IMTVec · Subpixel-Vec v3.0.2 Command-Line Interface."""
 from __future__ import annotations
 
 import argparse
@@ -11,7 +11,7 @@ from core.vectorizer import COLOR_TIERS, vectorize_image_subpixel
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="lumina-subpixel-vec",
-        description="Lumina-IMTVec · Subpixel-Vec v3.0.1 — Subpixel Shared-Boundary Planar SVG Vectorizer",
+        description="Lumina-IMTVec · Subpixel-Vec v3.0.2 — Subpixel Shared-Boundary Planar SVG Vectorizer",
     )
     ap.add_argument("input", type=Path, help="Input raster image (PNG/JPG/WebP)")
     ap.add_argument("-o", "--output", type=Path, default=None, help="Output SVG path (default: <input>.svg)")

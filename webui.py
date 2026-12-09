@@ -1,4 +1,4 @@
-"""Lumina-IMTVec · Subpixel-Vec Studio v3.0.1 WebUI Server (`python -B webui.py --port 8092`).
+"""Lumina-IMTVec · Subpixel-Vec Studio v3.0.2 WebUI Server (`python -B webui.py --port 8092`).
 
 Zero-framework multithreaded HTTP server built on Python standard library `ThreadingHTTPServer`:
   - 4 Color Tiers (`low` 低 / `medium` 中 / `high` 高 / `ultra` 极致)
@@ -46,7 +46,7 @@ OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 PARENT_PROJECT = "Lumina-IMTVec"
 SUBPROJECT_NAME = "Lumina-Subpixel-Vec"
-RELEASE_VERSION = "3.0.1"
+RELEASE_VERSION = "3.0.2"
 GITHUB_REPO = "KasoluINT/Lumina-IMTVec"
 
 _UPDATE_CACHE_TTL = 600.0
@@ -242,7 +242,13 @@ def _run_vectorize_job(jid: str, src_path: Path, params: dict) -> None:
                     orig_rgb = np.asarray(Image.alpha_composite(bg, im_orig.convert("RGBA")).convert("RGB"), dtype=np.float32)
                 else:
                     orig_rgb = np.asarray(im_orig.convert("RGB"), dtype=np.float32)
-            mse = float(np.mean((orig_rgb - ren_rgba[:, :, :3].astype(np.float32)) ** 2))
+            # Composite transparent SVG render over matching white backdrop for accurate PSNR
+            if res.has_transparency or bool(np.any(ren_rgba[:, :, 3] < 255)):
+                ren_a = ren_rgba[:, :, 3:4].astype(np.float32) * (1.0 / 255.0)
+                ren_rgb = ren_rgba[:, :, :3].astype(np.float32) * ren_a + 255.0 * (1.0 - ren_a)
+            else:
+                ren_rgb = ren_rgba[:, :, :3].astype(np.float32)
+            mse = float(np.mean((orig_rgb - ren_rgb) ** 2))
             psnr_db = round(float(10.0 * np.log10((255.0 ** 2) / max(mse, 1e-6))), 2)
 
             _update_job(
@@ -264,6 +270,7 @@ def _run_vectorize_job(jid: str, src_path: Path, params: dict) -> None:
                 seconds=round(res.seconds, 2),
                 psnr_db=psnr_db,
                 cpp_accelerated=res.cpp_accelerated,
+                has_transparency=res.has_transparency,
                 error="",
             )
         except Exception as exc:

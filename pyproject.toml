@@ -1,6 +1,6 @@
 [project]
 name = "lumina-imtvec"
-version = "3.0.1"
+version = "3.0.2"
 description = "Lumina-IMTVec (Subpixel-Vec v3.0): Stage-1 V4 CNN guided subpixel shared-boundary planar SVG vectorization engine with L/A/Q/C fitting & elliptical SVG gradients"
 readme = "README.md"
 license = { file = "LICENSE" }

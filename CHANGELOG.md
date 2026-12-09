@@ -1,5 +1,15 @@
 # Changelog
 
+## [3.0.2] - 2026-12-09 — Fix Real-CUGAN DirectML Tile Corruption & Full RGBA Transparency Preservation
+- **Fix Blue/Purple Tiled Corruption on Windows DirectML (`core/preprocess.py`, `core/line_net.py`)**:
+  - `DmlExecutionProvider` miscompiled Real-CUGAN opset-17 preprocessing models (`realcugan_*.onnx`) into blue/purple corrupted tiles on images that triggered auto de-patina restoration (`patina_score >= 0.24`), whereas `boundary_contour_v4.onnx` stays bit-accurate (`max_abs_diff = 1.4e-5`) on DirectML.
+  - Real-CUGAN preprocessing now excludes `DmlExecutionProvider` (uses `CUDAExecutionProvider` / `CPUExecutionProvider`), enables `ORT_SEQUENTIAL` + `enable_mem_pattern = False`, and includes a runtime MAE sanity guard (`> 28 / 255`) with automatic CPU / bicubic fallback.
+- **Full RGBA Transparent Background Preservation (`core/vectorizer.py`, `webui.py`, `index.html`)**:
+  - Transparent PNG/WebP inputs (`alpha < 128`) are isolated into a non-emitted sentinel region with a crisp silhouette boundary before gradient merging and planar graph extraction — converted SVGs and PNG previews preserve exact transparent backgrounds and interior holes instead of turning into solid white backgrounds.
+  - Fixed WebUI split-curtain clipping (`#imgBase` `clipPath`) and PSNR computation for transparent SVGs so checkerboard/dark backdrops render cleanly with zero bleed-through.
+
+---
+
 ## [3.0.1] - 2026-12-08 — Stage-1 V4 Low-Contrast Hairline & Colored Lineart Protection
 - **Stage-1 V4 Thin Colored Lineart Protection (`core/deblur_quant.py`)**:
   - Restores strictly darker `1.0–1.5 px` pastel hair-strand and colored lineart ridges (`v4.ink_center >= 0.38`) that AA unmixing previously brightened/fragmented, while leaving monotonic wide Gaussian blur ramps untouched.

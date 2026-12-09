@@ -225,6 +225,7 @@ def _get_ort_session(onnx_path: Path):
     if key not in _ORT_CACHE:
         so = ort.SessionOptions()
         so.enable_mem_pattern = False
+        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         force_cpu = os.environ.get("LUMINA_FORCE_CPU", "").strip() in ("1", "true", "yes")
         avail = ort.get_available_providers()
         providers = []
