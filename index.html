@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Lumina-IMTVec · Subpixel-Vec Studio v3.0 — 亚像素共享边界矢量化工作台</title>
+<title>Lumina-IMTVec · Subpixel-Vec Studio v3.1 — 亚像素共享边界矢量化工作台</title>
 <link rel="icon" href="/favicon.ico">
 <style>
 :root[data-theme="dark"] {
@@ -335,7 +335,7 @@ header {
 /* Segmented Mode Cards */
 .mode-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: 1fr;
   gap: 7px;
 }
 .mode-card {
@@ -706,14 +706,14 @@ details.adv summary {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 5px 9px 5px 5px;
+  padding: 5px 6px 5px 5px;
   border-radius: 10px;
   background: var(--surface);
   border: 1.5px solid var(--border);
   cursor: pointer;
   flex-shrink: 0;
-  max-width: 210px;
-  transition: all 0.14s;
+  max-width: 236px;
+  transition: border-color 0.14s, box-shadow 0.14s;
 }
 .hist-item:hover { border-color: var(--border-hi); }
 .hist-item.active { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-glow); }
@@ -723,29 +723,33 @@ details.adv summary {
   border-radius: 7px;
   object-fit: cover;
   background: var(--bg);
+  flex-shrink: 0;
 }
-.hist-meta { min-width: 0; }
+.hist-meta { min-width: 0; flex: 1; }
 .hist-name { font-size: 12px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 120px; }
-.hist-sub { font-size: 10.5px; color: var(--muted); }
+.hist-sub { font-size: 10.5px; color: var(--muted); white-space: nowrap; }
 .hist-del {
-  position: absolute;
-  top: -5px;
-  right: -5px;
-  width: 18px;
-  height: 18px;
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
   border-radius: 50%;
   border: 1px solid var(--border);
-  background: var(--surface);
+  background: var(--surface-2);
   color: var(--muted);
   font-size: 11px;
   line-height: 1;
   cursor: pointer;
-  display: none;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
+  opacity: 0.65;
+  transition: opacity 0.12s, background 0.12s, color 0.12s, border-color 0.12s;
 }
-.hist-item:hover .hist-del { display: flex; }
+.hist-item:hover .hist-del,
+.hist-item.active .hist-del,
+.hist-del:focus-visible { opacity: 1; }
 .hist-del:hover { background: var(--err); color: #ffffff; border-color: var(--err); }
+.hist-del:disabled { opacity: 0.35; cursor: wait; }
 
 @media (max-width: 960px) {
   .workspace { grid-template-columns: 1fr; overflow-y: auto; }
@@ -772,9 +776,9 @@ details.adv summary {
         <div class="brand-top">
           <span class="parent-tag">Lumina-IMTVec</span>
           <h1>Subpixel-Vec Studio</h1>
-          <span class="ver-pill" id="verPill">v3.0.2</span>
+          <span class="ver-pill" id="verPill" title="点击立即检查 GitHub 最新版本" style="cursor:pointer;">v3.1.0</span>
         </div>
-        <div class="brand-sub">一阶 V4 神经边界引导 · 亚像素共享边界平面拟合 · L/A/Q/C 多图元 + 椭圆径向渐变引擎</div>
+        <div class="brand-sub">V5 双阶段线条骨架 · 自适应元参数推理 · 纯平涂渐变与 Lumina 原生转换适配</div>
       </div>
     </div>
     <div class="hdr-right">
@@ -834,17 +838,17 @@ details.adv summary {
         <div class="tier-desc" id="tierDesc">单区渐变最多 8 阶 · 细腻腮红/肌肤光影（推荐默认）</div>
       </div>
 
-      <!-- Gradient Mode -->
+      <!-- Gradient Mode (SVG vector gradient hidden for Lumina-native flat stepped release) -->
       <div>
-        <div class="section-lbl"><span>渐变色彩模式</span></div>
+        <div class="section-lbl"><span>生成模式 · 渐变策略</span></div>
         <div class="mode-grid" id="gradGrid">
-          <button type="button" class="mode-card" data-grad="solid">
-            <strong>纯色平滑分层</strong>
-            <span>零渐变标签 · 3D打印/分色100%兼容</span>
+          <button type="button" class="mode-card active" data-grad="solid">
+            <strong>纯平涂渐变（Lumina 原生适配）</strong>
+            <span>零渐变标签 · 顶层扁平路径 · 直通 Lumina Studio / 3D 转换</span>
           </button>
-          <button type="button" class="mode-card active" data-grad="svg_gradient">
+          <button type="button" class="mode-card" data-grad="svg_gradient" hidden>
             <strong>真 SVG 矢量渐变</strong>
-            <span>线性 + 椭圆径向渐变 · 消除色阶断层</span>
+            <span>线性 + 椭圆径向渐变 · 适合 2D 网页/平面展示</span>
           </button>
         </div>
       </div>
@@ -854,8 +858,8 @@ details.adv summary {
         <div class="section-lbl"><span>跨浏览器共享边界处理</span></div>
         <div class="toggle-row">
           <div class="toggle-info">
-            <strong>消除渲染缝隙（补缝底层 1.0px）</strong>
-            <span>解决内置浏览器/WebView 抗锯齿细缝；导出仍可一键去描边</span>
+            <strong>消除渲染缝隙（Lumina 极速剥离协议）</strong>
+            <span>浏览零白缝且 Lumina Studio 导入时自动剥离；亦可右侧一键下载纯零描边版</span>
           </div>
           <label class="switch">
             <input type="checkbox" id="gapFillerChk" checked>
@@ -887,7 +891,7 @@ details.adv summary {
             <label for="advTol">曲线拟合容差 tol (px)</label>
             <input type="number" id="advTol" min="0.10" max="1.20" step="0.02" placeholder="按档位">
           </div>
-          <div class="field-row">
+          <div class="field-row" hidden>
             <label for="advGradRmse">渐变合并 RMSE 阈值</label>
             <input type="number" id="advGradRmse" min="2.0" max="14.0" step="0.2" placeholder="按档位">
           </div>
@@ -937,7 +941,7 @@ details.adv summary {
 
         <div class="dl-group">
           <a class="dl-btn primary disabled" id="dlSvgBtn" href="#">下载 SVG</a>
-          <a class="dl-btn disabled" id="dlPureBtn" href="#" title="一键剥离补缝描边层，输出零描边纯填充 SVG">纯填充无描边 SVG</a>
+          <a class="dl-btn disabled" id="dlPureBtn" href="#" title="一键剥离补缝描边层，输出零描边顶层扁平纯填充 SVG（Lumina Studio 最快导入）">Lumina 零描边 SVG</a>
           <a class="dl-btn disabled" id="dlPngBtn" href="#">高清 PNG (2×)</a>
         </div>
       </div>
@@ -948,8 +952,8 @@ details.adv summary {
         <div class="stage-badge right" id="badgeRight" hidden>Subpixel SVG</div>
 
         <div class="empty-stage" id="emptyStage">
-          <h2>Lumina-IMTVec · Subpixel-Vec v3.0</h2>
-          <p>上传任意动漫插画、厚涂立绘或图标，即可体验一阶 V4 神经边界引导下的亚像素共享边界矢量重构——支持四档色阶、纯色平滑分层与真 SVG 椭圆径向渐变。</p>
+          <h2>Lumina-IMTVec · Subpixel-Vec v3.1</h2>
+          <p>上传任意动漫插画、厚涂立绘或图标，即可体验 V5 双阶段线条骨架与自适应元参数引导的亚像素共享边界矢量重构——支持四档纯平涂渐变分阶，原生直通 Lumina Layer Studio 转换。</p>
         </div>
 
         <div class="canvas-wrap" id="canvasWrap" hidden>
@@ -969,7 +973,7 @@ details.adv summary {
         <div class="metric"><span>区域</span><strong id="mReg">—</strong></div>
         <div class="metric"><span>共享链</span><strong id="mChain">—</strong></div>
         <div class="metric"><span>色数</span><strong id="mCol">—</strong></div>
-        <div class="metric"><span>渐变 (线/径)</span><strong id="mGrad">—</strong></div>
+        <div class="metric"><span>输出模式</span><strong id="mGrad">—</strong></div>
         <div class="metric"><span>图元 (L/A/Q/C)</span><strong id="mCmd">—</strong></div>
         <div class="metric"><span>SVG 体积</span><strong id="mSize">—</strong></div>
         <div class="metric ok"><span>耗时</span><strong id="mTime">—</strong></div>
@@ -994,7 +998,7 @@ const TIER_INFO = {
 const state = {
   file: null,
   tier: 'high',
-  grad: 'svg_gradient',
+  grad: 'solid',
   prep: 'auto',
   view: 'split',
   bg: 'checker',
@@ -1024,8 +1028,10 @@ $('themeBtn').onclick = () => {
 };
 
 // Server info + remote GitHub update check
-fetch('/api/info').then(r => r.json()).then(info => {
-  $('verPill').textContent = 'v' + (info.release_version || '3.0.2');
+fetch('/api/info', { cache: 'no-store' }).then(r => r.json()).then(info => {
+  const vStr = 'v' + (info.release_version || '3.1.0');
+  $('verPill').dataset.baseVer = vStr;
+  if (!$('verPill').textContent.includes('·')) $('verPill').textContent = vStr;
   const cpp = $('cppChip');
   if (info.cpp_available) {
     cpp.classList.add('ok');
@@ -1044,17 +1050,48 @@ fetch('/api/info').then(r => r.json()).then(info => {
 }).catch(() => {});
 
 const IGNORED_VER_KEY = 'lumina_imtvec_ignored_ver';
-fetch('/api/check_update').then(r => r.json()).then(u => {
-  if (u && u.has_update && u.latest_version && localStorage.getItem(IGNORED_VER_KEY) !== u.latest_version) {
-    $('updateText').textContent = `发现 Lumina-IMTVec 新版本 v${u.latest_version}（当前 v${u.current_version}）`;
-    $('updateLink').href = u.release_url;
-    $('updateBanner').hidden = false;
-    $('updateDismiss').onclick = () => {
-      localStorage.setItem(IGNORED_VER_KEY, u.latest_version);
-      $('updateBanner').hidden = true;
-    };
+let updateRetryCount = 0;
+async function checkRemoteUpdate(manual = false) {
+  const pill = $('verPill');
+  const baseVer = pill.dataset.baseVer || pill.textContent.split(' ')[0] || 'v3.1.0';
+  pill.dataset.baseVer = baseVer;
+  if (manual) pill.textContent = `${baseVer} · 检查中...`;
+  try {
+    const url = `/api/check_update?${manual ? 'force=1&' : ''}_=${Date.now()}`;
+    const r = await fetch(url, { cache: 'no-store' });
+    const u = await r.json();
+    if (u && u.ok) {
+      if (u.has_update && u.latest_version) {
+        const ignored = localStorage.getItem(IGNORED_VER_KEY) === u.latest_version;
+        if (manual || !ignored) {
+          $('updateText').textContent = `发现 Lumina-IMTVec 新版本 v${u.latest_version}（当前 v${u.current_version}）`;
+          $('updateLink').href = u.release_url;
+          $('updateBanner').hidden = false;
+          $('updateDismiss').onclick = () => {
+            localStorage.setItem(IGNORED_VER_KEY, u.latest_version);
+            $('updateBanner').hidden = true;
+          };
+        }
+        pill.textContent = `${baseVer} · 有新版 v${u.latest_version}`;
+      } else {
+        pill.textContent = manual ? `${baseVer} · 已是最新` : baseVer;
+        if (manual) setTimeout(() => { pill.textContent = baseVer; }, 3500);
+      }
+      return;
+    }
+    throw new Error('offline');
+  } catch (_) {
+    if (manual) {
+      pill.textContent = `${baseVer} · 检查失败`;
+      setTimeout(() => { pill.textContent = baseVer; }, 3500);
+    } else if (updateRetryCount < 2) {
+      updateRetryCount += 1;
+      setTimeout(() => checkRemoteUpdate(false), updateRetryCount === 1 ? 4000 : 12000);
+    }
   }
-}).catch(() => {});
+}
+$('verPill').onclick = () => checkRemoteUpdate(true);
+checkRemoteUpdate(false);
 
 // Controls bindings
 function selectTier(t) {
@@ -1115,6 +1152,8 @@ async function submitJob(reprocessId = null) {
   }
   fd.append('color_tier', state.tier);
   fd.append('gradient_mode', state.grad);
+  fd.append('output_profile', state.grad === 'solid' ? 'lumina' : 'standard');
+  fd.append('auto_params', 'model');
   fd.append('preprocess_mode', state.prep);
   fd.append('gap_filler_width', $('gapFillerChk').checked ? '1.0' : '0.0');
   if ($('advColors').value.trim()) fd.append('target_colors', $('advColors').value.trim());
@@ -1150,7 +1189,15 @@ function startPolling(jid) {
   if (state.pollTimer) clearInterval(state.pollTimer);
   state.pollTimer = setInterval(async () => {
     try {
-      const r = await fetch(`/api/status?id=${encodeURIComponent(jid)}`);
+      const r = await fetch(`/api/status?id=${encodeURIComponent(jid)}`, { cache: 'no-store' });
+      if (!r.ok) {
+        clearInterval(state.pollTimer);
+        state.pollTimer = null;
+        $('runBtn').disabled = !state.file;
+        $('rerunBtn').disabled = false;
+        $('progBox').hidden = true;
+        return;
+      }
       const rec = await r.json();
       const pct = Math.round((rec.progress || 0) * 100);
       $('progStage').textContent = rec.stage || rec.status;
@@ -1231,7 +1278,7 @@ function applyViewMode() {
     $('imgBase').src = srcUrl;
     $('imgTop').src = svgUrl;
     $('badgeLeft').textContent = '原图';
-    $('badgeRight').textContent = state.activeJob.params?.gradient_mode === 'svg_gradient' ? 'SVG 矢量渐变' : '纯色平滑分层';
+    $('badgeRight').textContent = state.activeJob.params?.gradient_mode === 'svg_gradient' ? 'SVG 矢量渐变' : '纯平涂渐变 (Lumina)';
   } else if (state.view === 'svg') {
     $('imgBase').src = svgUrl;
   } else if (state.view === 'wireframe') {
@@ -1265,7 +1312,9 @@ function loadJobIntoStage(rec) {
     $('mChain').textContent = rec.n_chains ?? '—';
     const tk = rec.params?.color_tier || 'high';
     $('mCol').textContent = `${rec.n_colors ?? '—'} (${TIER_INFO[tk]?.label || tk})`;
-    $('mGrad').textContent = rec.params?.gradient_mode === 'svg_gradient' ? `${rec.n_linear_grads || 0} / ${rec.n_radial_grads || 0}` : '纯色模式';
+    $('mGrad').textContent = rec.params?.gradient_mode === 'svg_gradient'
+      ? `${rec.n_linear_grads || 0} / ${rec.n_radial_grads || 0}`
+      : '纯平涂 (Lumina)';
     const cc = rec.cmd_counts || {};
     $('mCmd').textContent = `${cc.L || 0} / ${cc.A || 0} / ${cc.Q || 0} / ${cc.C || 0}`;
     $('mSize').textContent = rec.svg_kb ? `${rec.svg_kb >= 1024 ? (rec.svg_kb / 1024).toFixed(2) + ' MB' : rec.svg_kb + ' KB'}` : '—';
@@ -1340,48 +1389,126 @@ window.addEventListener('pointerup', () => {
 
 // History strip
 let cachedJobs = [];
+const deletingIds = new Set();
+let historyReqSeq = 0;
+
+function resetStageToEmpty() {
+  if (state.pollTimer) {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
+  state.activeJobId = null;
+  state.activeJob = null;
+  $('canvasWrap').hidden = true;
+  $('emptyStage').hidden = false;
+  $('rerunBtn').hidden = true;
+  $('progBox').hidden = true;
+  $('imgBase').removeAttribute('src');
+  $('imgTop').removeAttribute('src');
+  ['mPsnr', 'mReg', 'mChain', 'mCol', 'mGrad', 'mCmd', 'mSize', 'mTime'].forEach(id => { $(id).textContent = '—'; });
+  ['dlSvgBtn', 'dlPureBtn', 'dlPngBtn'].forEach(id => {
+    $(id).classList.add('disabled');
+    $(id).setAttribute('href', '#');
+  });
+}
+
 function highlightHistory() {
   document.querySelectorAll('.hist-item').forEach(el => el.classList.toggle('active', el.dataset.id === state.activeJobId));
 }
-async function refreshHistory() {
+
+async function deleteHistoryJob(rec, delBtn, cardEl) {
+  const jid = rec.id;
+  if (!jid || deletingIds.has(jid)) return;
+  deletingIds.add(jid);
+  if (delBtn) delBtn.disabled = true;
   try {
-    const r = await fetch('/api/jobs');
+    const resp = await fetch(`/api/job?id=${encodeURIComponent(jid)}`, {
+      method: 'DELETE',
+      cache: 'no-store',
+    });
+    if (!resp.ok && resp.status !== 404) {
+      let msg = `删除失败 (HTTP ${resp.status})`;
+      try {
+        const err = await resp.json();
+        if (err && err.error) msg = err.error;
+      } catch (_) {}
+      throw new Error(msg);
+    }
+    if (cardEl && cardEl.parentNode) cardEl.remove();
+    cachedJobs = cachedJobs.filter(x => x.id !== jid);
+    if (state.activeJobId === jid) {
+      resetStageToEmpty();
+    }
+    await refreshHistory();
+  } catch (err) {
+    if (delBtn) delBtn.disabled = false;
+    alert(err?.message || '删除历史记录失败，请重试');
+  } finally {
+    deletingIds.delete(jid);
+  }
+}
+
+async function refreshHistory() {
+  const seq = ++historyReqSeq;
+  try {
+    const r = await fetch(`/api/jobs?_=${Date.now()}`, { cache: 'no-store' });
+    if (!r.ok) return;
     const data = await r.json();
-    cachedJobs = data.jobs || [];
+    if (seq !== historyReqSeq) return; // Ignore stale out-of-order response
+    cachedJobs = (data.jobs || []).filter(x => !deletingIds.has(x.id));
     const bar = $('historyBar');
-    bar.innerHTML = '<span class="hist-title">历史</span>';
+    bar.innerHTML = '';
+    const title = document.createElement('span');
+    title.className = 'hist-title';
+    title.textContent = '历史';
+    bar.appendChild(title);
+
     for (const rec of cachedJobs) {
       const div = document.createElement('div');
       div.className = 'hist-item' + (rec.id === state.activeJobId ? ' active' : '');
       div.dataset.id = rec.id;
+
+      const img = document.createElement('img');
+      img.src = `/file/${encodeURIComponent(rec.id)}/thumb`;
+      img.alt = '';
+
+      const meta = document.createElement('div');
+      meta.className = 'hist-meta';
+      const nameEl = document.createElement('div');
+      nameEl.className = 'hist-name';
+      nameEl.textContent = rec.filename || rec.id;
+      nameEl.title = rec.filename || rec.id;
+      const subEl = document.createElement('div');
+      subEl.className = 'hist-sub';
       const tk = rec.params?.color_tier || 'high';
-      const gm = rec.params?.gradient_mode === 'svg_gradient' ? '渐变' : '纯色';
-      const sub = rec.status === 'done'
+      const gm = rec.params?.gradient_mode === 'svg_gradient' ? 'SVG渐变' : '纯平涂';
+      subEl.textContent = rec.status === 'done'
         ? `${TIER_INFO[tk]?.label || tk} · ${gm} · ${rec.psnr_db || '—'}dB`
         : (rec.status === 'error' ? '失败' : '处理中...');
-      div.innerHTML = `
-        <img src="/file/${rec.id}/thumb" alt="">
-        <div class="hist-meta">
-          <div class="hist-name">${rec.filename || rec.id}</div>
-          <div class="hist-sub">${sub}</div>
-        </div>
-        <button class="hist-del" title="删除">✕</button>
-      `;
-      div.onclick = (e) => {
-        if (e.target.classList.contains('hist-del')) return;
-        loadJobIntoStage(rec);
-      };
-      div.querySelector('.hist-del').onclick = async (e) => {
+      meta.appendChild(nameEl);
+      meta.appendChild(subEl);
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'hist-del';
+      delBtn.title = '删除此记录';
+      delBtn.setAttribute('aria-label', '删除此记录');
+      delBtn.textContent = '✕';
+      delBtn.addEventListener('pointerdown', e => e.stopPropagation());
+      delBtn.addEventListener('click', e => {
+        e.preventDefault();
         e.stopPropagation();
-        await fetch(`/api/job?id=${encodeURIComponent(rec.id)}`, { method: 'DELETE' });
-        if (state.activeJobId === rec.id) {
-          state.activeJobId = null;
-          state.activeJob = null;
-          $('canvasWrap').hidden = true;
-          $('emptyStage').hidden = false;
-        }
-        refreshHistory();
-      };
+        deleteHistoryJob(rec, delBtn, div);
+      });
+
+      div.addEventListener('click', e => {
+        if (e.target.closest('.hist-del')) return;
+        loadJobIntoStage(rec);
+      });
+
+      div.appendChild(img);
+      div.appendChild(meta);
+      div.appendChild(delBtn);
       bar.appendChild(div);
     }
     if (!state.activeJobId && cachedJobs.length > 0) {

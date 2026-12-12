@@ -20,17 +20,21 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from .adaptive_params import MetaParams, resolve_adaptive_config
 from .boundary_net_v4 import infer_v4_field_onnx
 from .cavity_color import srgb_to_toe_oklab
 from .deblur_quant import segment_unified_planar_2x
+from .line_boundary_v5 import infer_v5_field_onnx
 from .planar_graph import extract_subpixel_planar_graph
 from .preprocess import preprocess_patina_image
 from .primitive_fit import _fmt, fit_shared_chain, primitives_to_svg_d, reverse_primitives
 from .svg_gradient import build_svg_defs_and_fill_attr, fit_region_svg_fills, merge_gradient_regions_2x
 
+DEFAULT_V5_ONNX = Path(__file__).resolve().parents[1] / "weights" / "line_boundary_v5.onnx"
+DEFAULT_V5_STAGE2_ONNX = Path(__file__).resolve().parents[1] / "weights" / "line_refiner_v5_stage2.onnx"
 DEFAULT_V4_ONNX = Path(__file__).resolve().parents[1] / "weights" / "boundary_contour_v4.onnx"
 
-# 4 curated per-region gradient stratification tiers: 低 (≤3阶) / 中 (≤5阶) / 高 (≤8阶) / 极致 (≤14阶)
+# 4 curated per-region gradient stratification & Plan A S-CIELAB tiers: 低 (≤3阶) / 中 (≤5阶) / 高 (≤8阶) / 极致 (≤14阶)
 COLOR_TIERS: dict[str, dict[str, object]] = {
     "low": {
         "label": "低",
@@ -40,6 +44,10 @@ COLOR_TIERS: dict[str, dict[str, object]] = {
         "target_colors": 56,
         "min_pal_dist": 0.026,
         "rd_scale": 1.45,
+        "jnd_base": 4.6,
+        "pal_merge_jnd": 4.0,
+        "a_ricco": 20.0,
+        "csf_small_gain": 9.0,
         "max_grad_rmse": 8.0,
         "tol": 0.36,
     },
@@ -51,6 +59,10 @@ COLOR_TIERS: dict[str, dict[str, object]] = {
         "target_colors": 88,
         "min_pal_dist": 0.020,
         "rd_scale": 1.18,
+        "jnd_base": 3.7,
+        "pal_merge_jnd": 3.4,
+        "a_ricco": 18.0,
+        "csf_small_gain": 8.5,
         "max_grad_rmse": 6.8,
         "tol": 0.33,
     },
@@ -62,6 +74,10 @@ COLOR_TIERS: dict[str, dict[str, object]] = {
         "target_colors": 128,
         "min_pal_dist": 0.015,
         "rd_scale": 1.00,
+        "jnd_base": 3.0,
+        "pal_merge_jnd": 2.8,
+        "a_ricco": 16.0,
+        "csf_small_gain": 8.0,
         "max_grad_rmse": 5.8,
         "tol": 0.30,
     },
@@ -73,6 +89,10 @@ COLOR_TIERS: dict[str, dict[str, object]] = {
         "target_colors": 224,
         "min_pal_dist": 0.008,
         "rd_scale": 0.62,
+        "jnd_base": 2.0,
+        "pal_merge_jnd": 1.7,
+        "a_ricco": 10.0,
+        "csf_small_gain": 6.0,
         "max_grad_rmse": 3.8,
         "tol": 0.24,
     },
@@ -98,6 +118,65 @@ class SubpixelVectorResult:
     n_radial_grads: int = 0
     cpp_accelerated: bool = False
     has_transparency: bool = False
+    adaptive_source: str = "off"
+    w_stroke_2x: float = 3.2
+    output_profile: str = "lumina"
+
+
+def _sample_primitives_xy(start: tuple[float, float], prims: list[tuple]) -> list[tuple[float, float]]:
+    """Sample compact representative polygon points along fitted L/A/Q/C primitives for area validation."""
+    pts: list[tuple[float, float]] = [(float(start[0]), float(start[1]))]
+    cx, cy = float(start[0]), float(start[1])
+    for pr in prims:
+        cmd = pr[0]
+        if cmd == "L":
+            ex, ey = float(pr[1]), float(pr[2])
+            pts.append((ex, ey))
+            cx, cy = ex, ey
+        elif cmd == "Q":
+            qx, qy, ex, ey = float(pr[1]), float(pr[2]), float(pr[3]), float(pr[4])
+            # Exact midpoint at t=0.5 catches curved zero-chord loops cleanly
+            pts.append((0.25 * cx + 0.5 * qx + 0.25 * ex, 0.25 * cy + 0.5 * qy + 0.25 * ey))
+            pts.append((ex, ey))
+            cx, cy = ex, ey
+        elif cmd == "C":
+            x1, y1, x2, y2, ex, ey = (
+                float(pr[1]), float(pr[2]), float(pr[3]), float(pr[4]), float(pr[5]), float(pr[6])
+            )
+            pts.append((0.125 * cx + 0.375 * x1 + 0.375 * x2 + 0.125 * ex, 0.125 * cy + 0.375 * y1 + 0.375 * y2 + 0.125 * ey))
+            pts.append((ex, ey))
+            cx, cy = ex, ey
+        elif cmd == "A":
+            r = abs(float(pr[1]))
+            large_arc = int(pr[2])
+            sweep = int(pr[3])
+            ex, ey = float(pr[4]), float(pr[5])
+            dx, dy = ex - cx, ey - cy
+            chord = float(np.hypot(dx, dy))
+            if chord > 1e-6:
+                half = 0.5 * chord
+                r_eff = max(r, half)
+                d_c = float(np.sqrt(max(0.0, r_eff * r_eff - half * half)))
+                sag = (r_eff + d_c) if large_arc else (r_eff - d_c)
+                sgn = 1.0 if sweep == 1 else -1.0
+                mx = 0.5 * (cx + ex) + sgn * sag * (dy / chord)
+                my = 0.5 * (cy + ey) + sgn * sag * (-dx / chord)
+                pts.append((mx, my))
+            pts.append((ex, ey))
+            cx, cy = ex, ey
+    return pts
+
+
+def _loop_abs_area(pts: list[tuple[float, float]]) -> float:
+    n = len(pts)
+    if n < 3:
+        return 0.0
+    acc = 0.0
+    x0, y0 = pts[-1]
+    for x1, y1 in pts:
+        acc += x0 * y1 - x1 * y0
+        x0, y0 = x1, y1
+    return 0.5 * abs(acc)
 
 
 def resolve_tier_params(
@@ -131,9 +210,13 @@ def vectorize_image_subpixel(
     unmix_iters: int = 2,
     n_taubin: int = 8,
     gap_filler_width: float = 1.0,
-    gradient_mode: str = "solid",  # "solid" (pure flat fills) | "svg_gradient" (true SVG linear/radialGradient)
+    gradient_mode: str = "solid",  # "solid" (纯平涂渐变) | "svg_gradient" (真 SVG linear/radialGradient)
+    output_profile: str = "auto",  # "auto" (solid->lumina, svg_gradient->standard) | "lumina" | "standard"
     max_grad_rmse: float | None = None,
     v4_onnx_path: Path | None = None,
+    auto_params: str = "model",  # "off" | "heuristic" | "model" (auto-falls back to heuristic if ONNX missing)
+    meta_override: MetaParams | None = None,
+    meta_onnx_path: Path | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> SubpixelVectorResult:
     """Vectorize an illustration using unified subpixel shared-boundary planar fitting."""
@@ -142,13 +225,37 @@ def vectorize_image_subpixel(
         color_tier, target_colors=target_colors, tol=tol, max_grad_rmse=max_grad_rmse,
     )
     eff_colors = int(tier["target_colors"])
+    exact_target_colors: int | None = (
+        max(8, min(256, int(target_colors))) if target_colors is not None else None
+    )
     eff_tol = float(tier["tol"])
     eff_min_pal_dist = float(tier["min_pal_dist"])
     eff_rd_scale = float(tier["rd_scale"])
+    eff_jnd_base = float(tier.get("jnd_base", 3.0))
+    eff_pal_jnd = float(tier.get("pal_merge_jnd", 2.4))
+    if exact_target_colors is not None and exact_target_colors > 95:
+        eff_pal_jnd = min(eff_pal_jnd, 2.8 * ((95.0 / float(exact_target_colors)) ** 0.65))
+    eff_a_ricco = float(tier.get("a_ricco", 16.0))
+    eff_csf_gain = float(tier.get("csf_small_gain", 8.0))
     eff_grad_rmse = float(tier["max_grad_rmse"])
     eff_max_steps = int(tier["max_grad_steps"])
     eff_max_stops = int(tier["max_stops"])
-    gmode = str(gradient_mode or "solid").strip().lower()
+    gmode_raw = str(gradient_mode or "solid").strip().lower()
+    if gmode_raw in ("flat", "flat_gradient", "solid_gradient", "lumina"):
+        gmode = "solid"
+    elif gmode_raw == "svg_gradient":
+        gmode = "svg_gradient"
+    else:
+        gmode = "solid"
+    prof_raw = str(output_profile or "auto").strip().lower()
+    if prof_raw == "lumina":
+        # Lumina Layer Studio native profile strictly enforces pure flat-color stepped gradients (no <defs>/gradient tags)
+        gmode = "solid"
+        eff_profile = "lumina"
+    elif prof_raw == "standard":
+        eff_profile = "standard"
+    else:
+        eff_profile = "lumina" if gmode == "solid" else "standard"
 
     def _prog(p: float, msg: str) -> None:
         if progress_cb is not None:
@@ -211,27 +318,50 @@ def vectorize_image_subpixel(
         sr_2x = cv2.resize(clean_1x, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC)
     h2, w2 = sr_2x.shape[:2]
 
-    # 2. Stage 1 V4 CNN ONLY (NO Stage 2 refiner!)
-    _prog(0.24, "推理一阶 V4 神经边界与角点场...")
-    onnx_p = v4_onnx_path or DEFAULT_V4_ONNX
-    v4 = infer_v4_field_onnx(clean_1x, onnx_path=onnx_p)
+    # 2. Focused 7-ch V5 Line-Boundary CNN + Stage-2 Geometric Weak-Line Rescue & De-Cloud Refiner (auto fallback to V4)
+    _prog(0.24, "推理 V5 锐利线条骨架与边界场（含二阶几何弱线补强与云雾抹除）...")
+    if v4_onnx_path is not None:
+        v4 = infer_v4_field_onnx(clean_1x, onnx_path=v4_onnx_path)
+    elif DEFAULT_V5_ONNX.is_file():
+        v4 = infer_v5_field_onnx(clean_1x, DEFAULT_V5_ONNX, refine_stage2=True)
+    else:
+        v4 = infer_v4_field_onnx(clean_1x, onnx_path=DEFAULT_V4_ONNX)
     if alpha_1x is not None:
         trans_1x = (alpha_1x < 128).astype(np.uint8)
         k3 = np.ones((3, 3), dtype=np.uint8)
         sil_edge = (cv2.dilate(trans_1x, k3) != cv2.erode(trans_1x, k3)).astype(np.float32)
         v4.boundary = np.maximum(v4.boundary, sil_edge * 0.96)
 
-    # 3. Unified Single-Layer AA-Unmixed Planar Segmentation (no ink layer!)
-    _prog(0.46, f"渐变扩散去噪与 {tier['label']} 档分阶（单区 ≤{eff_max_steps} 阶）...")
+    # 2b. Scale- & Quality-Adaptive Parameter Resolution (Tier 1 heuristic / Tier 2 ONNX residual model)
+    adaptive_cfg = resolve_adaptive_config(
+        clean_1x,
+        v4,
+        patina_score=float(prep.patina_score),
+        mode=str(auto_params),
+        meta_override=meta_override,
+        onnx_path=meta_onnx_path,
+    )
+    eff_tol_used = eff_tol * float(adaptive_cfg.tol_scale)
+    use_adaptive = str(auto_params).strip().lower() != "off" or meta_override is not None
+    eff_taubin = max(4, min(16, int(round(float(n_taubin) * float(adaptive_cfg.n_taubin_scale)))))
+
+    # 3. Unified Single-Layer First-Class CNN Skeleton + Plan A S-CIELAB Planar Segmentation
+    _prog(0.46, f"一等公民骨架保护与 S-CIELAB 感知并色 · {tier['label']} 档分阶（单区 ≤{eff_max_steps} 阶）...")
     reg_2x, reg_pal, pal_hexes, sr_clean_2x = segment_unified_planar_2x(
         sr_2x,
         v4,
         target_colors=eff_colors,
+        exact_target_colors=exact_target_colors,
         unmix_iters=unmix_iters,
         rd_scale=eff_rd_scale,
         min_pal_dist=eff_min_pal_dist,
         max_grad_steps=eff_max_steps,
         subdivide_gradients=(eff_max_steps >= 10 and gmode == "solid"),
+        jnd_base=eff_jnd_base,
+        pal_merge_jnd=eff_pal_jnd,
+        a_ricco=eff_a_ricco,
+        csf_small_gain=eff_csf_gain,
+        adaptive_cfg=adaptive_cfg if use_adaptive else None,
     )
 
     # Isolate transparent exterior/holes cleanly before gradient merging & planar graph extraction
@@ -277,11 +407,29 @@ def vectorize_image_subpixel(
 
     reg_gray = pal_gray[reg_pal]
     reg_plab = pal_plab[reg_pal]
+    if gmode == "svg_gradient":
+        # Merged gradient regions do NOT have a constant luminosity across their border!
+        # Mark spatially-varying regions (`std >= 0.035`) with `-1.0` so subpixel iso-contour pull
+        # samples local boundary luminosity instead of a stale single-band palette average.
+        n_cur = int(reg_2x.max()) + 1
+        g_sr = (
+            0.299 * sr_clean_2x[:, :, 0].astype(np.float64)
+            + 0.587 * sr_clean_2x[:, :, 1].astype(np.float64)
+            + 0.114 * sr_clean_2x[:, :, 2].astype(np.float64)
+        ) / 255.0
+        fl_g = reg_2x.ravel()
+        cnt_g = np.maximum(np.bincount(fl_g, minlength=n_cur).astype(np.float64), 1.0)
+        mu_g = np.bincount(fl_g, weights=g_sr.ravel(), minlength=n_cur) / cnt_g
+        var_g = np.maximum(0.0, np.bincount(fl_g, weights=(g_sr.ravel() ** 2), minlength=n_cur) / cnt_g - mu_g * mu_g)
+        reg_gray = np.where(np.sqrt(var_g) >= 0.035, -1.0, mu_g).astype(np.float32)
 
     # 4. Exact Topological Planar Shared-Boundary Graph + Subpixel Iso-Contour & T-Junction Relaxation
     _prog(0.70, "构建亚像素共享边界平面拓扑图与 T 结点平滑...")
     graph = extract_subpixel_planar_graph(
-        reg_2x, sr_2x, v4, reg_gray=reg_gray, reg_plab=reg_plab, n_taubin=n_taubin,
+        reg_2x, sr_2x, v4, reg_gray=reg_gray, reg_plab=reg_plab,
+        n_taubin=eff_taubin,
+        disp_scale=float(adaptive_cfg.disp_scale),
+        preserve_fine_rims=use_adaptive and adaptive_cfg.refine_halos,
     )
 
     # 4b. Fit analytical SVG `<linearGradient>` / `<radialGradient>` fills if requested
@@ -293,32 +441,37 @@ def vectorize_image_subpixel(
         )
 
     # 5. Fit EVERY Shared Chain ONCE with Multi-Primitive (`L`, `A`, `Q`, `C`) + exact analytical reverse
+    #    (transparent C++17 batch accelerator when DLL is available, 100% pure-Python fallback otherwise)
     _prog(0.84, "多图元共享链拟合 (L / A / Q / C)...")
-    cpp_used = False
-    fitted_fwd_d: dict[int, tuple[tuple[float, float], str]] = {}
-    fitted_rev_d: dict[int, tuple[tuple[float, float], str]] = {}
+    from .subpixel_accel_cpp import fit_all_shared_chains_cpp, is_cpp_available
+
+    cpp_fit = fit_all_shared_chains_cpp(graph.chains, tol=eff_tol_used)
+    cpp_used = cpp_fit is not None or is_cpp_available()
+    fitted_fwd_d: dict[int, tuple[tuple[float, float], str, float]] = {}
+    fitted_rev_d: dict[int, tuple[tuple[float, float], str, float]] = {}
     cmd_counter: Counter[str] = Counter()
 
-    try:
-        from .subpixel_accel_cpp import fit_all_shared_chains_cpp, is_cpp_available
-
-        if is_cpp_available():
-            fitted_fwd_d, fitted_rev_d, cmd_counter = fit_all_shared_chains_cpp(graph.chains, tol=eff_tol)
-            cpp_used = True
-    except Exception:
-        cpp_used = False
-
-    if not cpp_used:
+    if cpp_fit is not None:
+        fitted_fwd_d, fitted_rev_d, cmd_counter = cpp_fit
+    else:
         for ch in graph.chains:
-            ch_tol = max(eff_tol * 1.65, 0.50) if ch.is_soft_grad else eff_tol
+            ch_tol = max(eff_tol_used * 1.65, 0.50) if ch.is_soft_grad else eff_tol_used
+            if ch.is_fine_rim:
+                ch_tol = min(ch_tol, 0.10)
             start_f, prims_f = fit_shared_chain(ch, tol=ch_tol)
             start_r, prims_r = reverse_primitives(start_f, prims_f)
-            fitted_fwd_d[ch.chain_id] = (start_f, primitives_to_svg_d(prims_f))
-            fitted_rev_d[ch.chain_id] = (start_r, primitives_to_svg_d(prims_r))
+            pts_f = _sample_primitives_xy(start_f, prims_f)
+            shoe_f = 0.0
+            for idx_p in range(len(pts_f) - 1):
+                x0_p, y0_p = pts_f[idx_p]
+                x1_p, y1_p = pts_f[idx_p + 1]
+                shoe_f += x0_p * y1_p - x1_p * y0_p
+            fitted_fwd_d[ch.chain_id] = (start_f, primitives_to_svg_d(prims_f), shoe_f)
+            fitted_rev_d[ch.chain_id] = (start_r, primitives_to_svg_d(prims_r), -shoe_f)
             for pr in prims_f:
                 cmd_counter[pr[0]] += 1
 
-    # 6. Assemble Region Paths (each region traverses exact shared chains -> 0 gaps, 0 overlap)
+    # 6. Assemble Region Paths (each region traverses exact shared chains -> 0 gaps, 0 overlap, 0 zero-area loops)
     _prog(0.94, "组装无重叠 SVG 矢量路径...")
     reg_areas = np.bincount(reg_2x.ravel(), minlength=graph.n_regions)
     reg_order = np.argsort(-reg_areas).tolist()
@@ -340,12 +493,19 @@ def vectorize_image_subpixel(
             if not loop_cids:
                 continue
             first_scid = loop_cids[0]
-            s_pt = fitted_fwd_d[first_scid][0] if first_scid > 0 else fitted_rev_d[-first_scid][0]
+            first_entry = fitted_fwd_d[first_scid] if first_scid > 0 else fitted_rev_d[-first_scid]
+            s_pt = first_entry[0]
             seg_strs = [f"M{_fmt(s_pt[0])} {_fmt(s_pt[1])}"]
+            shoe_sum = 0.0
             for scid in loop_cids:
-                d_seg = fitted_fwd_d[scid][1] if scid > 0 else fitted_rev_d[-scid][1]
+                entry = fitted_fwd_d[scid] if scid > 0 else fitted_rev_d[-scid]
+                d_seg = entry[1]
                 if d_seg:
                     seg_strs.append(d_seg)
+                shoe_sum += entry[2]
+            # Skip degenerate zero-area / 2-point back-and-forth subpaths so Lumina Studio receives 0 area_collapse fragments
+            if 0.5 * abs(shoe_sum) < 1e-3:
+                continue
             seg_strs.append("Z")
             subpaths.append("".join(seg_strs))
         if subpaths:
@@ -365,31 +525,50 @@ def vectorize_image_subpixel(
                 used_colors.add(fill_attr.lower())
             region_paths.append((fill_attr, " ".join(subpaths)))
 
-    # 7. Serialize Clean SVG (optional underlay gap-filler eliminates WebView/Chromium AA hairline seams!)
+    # 7. Serialize Clean SVG
+    #    - `lumina` profile: zero `<g>` wrappers & zero `<defs>`, strictly top-level `<path>` elements so
+    #      Lumina Layer Studio hits BOTH native C++ `lumina-svg-core` AND `_is_strict_top_level_path_svg`,
+    #      with byte-exact `_is_common_generated_gap_filler_path_tag` (`stroke-width="2"`) when gap-filler is on.
+    #    - `standard` profile: grouped `<defs>` + `<g id="gap-filler">` + `<g id="planar-fills">` (for `svg_gradient`).
     svg_lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">',
     ]
-    if defs_lines:
-        svg_lines.append("  <defs>")
-        svg_lines.extend(defs_lines)
-        svg_lines.append("  </defs>")
-
     gfw = max(0.0, float(gap_filler_width))
-    if gfw > 0.0:
-        sw_s = _fmt(gfw)
-        svg_lines.append(
-            f'  <g id="gap-filler" class="lumina-gap-filler" fill="none" stroke-width="{sw_s}" '
-            f'stroke-linejoin="round" stroke-linecap="round">'
-        )
-        for fill_attr, d_str in region_paths:
-            svg_lines.append(f'    <path stroke="{fill_attr}" d="{d_str}"/>')
-        svg_lines.append("  </g>")
+    has_trans = bool(trans_rids)
 
-    svg_lines.append('  <g id="planar-fills" stroke="none">')
-    for fill_attr, d_str in region_paths:
-        svg_lines.append(f'    <path fill="{fill_attr}" fill-rule="evenodd" d="{d_str}"/>')
-    svg_lines.append("  </g>")
+    if eff_profile == "lumina" and not defs_lines:
+        if gfw > 0.0:
+            # Exact byte layout for Lumina's `_is_common_generated_gap_filler_path_tag` (`stroke-width="2"`, 16 quotes);
+            # keep thin stroke on RGBA transparent exteriors so transparent margins never halo.
+            sw_s = _fmt(min(gfw, 1.0)) if has_trans else "2"
+            for fill_attr, d_str in reversed(region_paths):
+                svg_lines.append(
+                    f'<path class="qq3d-gap-filler" d="{d_str}" fill="none" stroke="{fill_attr}" '
+                    f'stroke-width="{sw_s}" stroke-linejoin="round" stroke-linecap="round" '
+                    f'vector-effect="non-scaling-stroke"/>'
+                )
+        for fill_attr, d_str in region_paths:
+            svg_lines.append(f'<path fill="{fill_attr}" fill-rule="evenodd" stroke="none" d="{d_str}"/>')
+    else:
+        if defs_lines:
+            svg_lines.append("  <defs>")
+            svg_lines.extend(defs_lines)
+            svg_lines.append("  </defs>")
+        if gfw > 0.0:
+            sw_s = _fmt(gfw)
+            svg_lines.append('  <g id="gap-filler" class="qq3d-gap-filler">')
+            for fill_attr, d_str in reversed(region_paths):
+                svg_lines.append(
+                    f'    <path class="qq3d-gap-filler" d="{d_str}" fill="none" stroke="{fill_attr}" '
+                    f'stroke-width="{sw_s}" stroke-linejoin="round" stroke-linecap="round" '
+                    f'vector-effect="non-scaling-stroke"/>'
+                )
+            svg_lines.append("  </g>")
+        svg_lines.append('  <g id="planar-fills" stroke="none">')
+        for fill_attr, d_str in region_paths:
+            svg_lines.append(f'    <path fill="{fill_attr}" fill-rule="evenodd" stroke="none" d="{d_str}"/>')
+        svg_lines.append("  </g>")
     svg_lines.append("</svg>")
     svg_text = "\n".join(svg_lines)
 
@@ -412,5 +591,8 @@ def vectorize_image_subpixel(
         n_linear_grads=n_lin_g,
         n_radial_grads=n_rad_g,
         cpp_accelerated=cpp_used,
-        has_transparency=bool(trans_rids),
+        has_transparency=has_trans,
+        adaptive_source=str(adaptive_cfg.meta.source),
+        w_stroke_2x=float(adaptive_cfg.stats.w_stroke_2x),
+        output_profile=eff_profile,
     )

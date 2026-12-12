@@ -1,5 +1,28 @@
 # Changelog
 
+## [3.1.0] - 2026-12-12 — V5 Two-Stage Line Skeleton, Adaptive ONNX Meta-Params, Pure Flat-Color Gradients & Native Lumina Studio Compatibility
+- **V5 Two-Stage Line-Boundary CNN (`weights/line_boundary_v5.onnx` + `weights/line_refiner_v5_stage2.onnx`)**:
+  - Replaces legacy V4 boundary heuristic with a dedicated 7+2ch line-center / line-body / boundary / tangent CNN trained to filter smooth gradients while rescuing low-contrast thin hairlines and outlines as first-class citizens (`core/line_skeleton.py`, `core/line_boundary_v5.py`).
+  - Stage-2 geometric refiner clears low-confidence fog clouds and bridges weak outline gaps without breaking high-confidence ink strokes.
+- **Scale- & Quality-Adaptive Parameters + Lightweight ONNX Predictor (`core/adaptive_params.py`, `weights/meta_param_predictor.onnx`)**:
+  - Consolidates empirical thresholds into 16 physical image statistics + 10 bounded continuous meta-parameters (`auto_params="model" | "heuristic" | "off"`).
+  - Ships a CV-verified `1.37 KB` Ridge residual ONNX predictor (`< 0.001 ms/image` CPU) that reduces unseen held-out loss and region fragmentation (`-5.9%` fewer regions) across clean PNGs and compressed JPEGs.
+- **Continuous Rim & Outline Purification (`core/perceptual_merge.py`, `core/inverse_color.py`, `core/planar_graph.py`)**:
+  - Eliminates broken neon/colored letter rims, dark-glow outer halos & newly exposed outer-rim halo burrs (two-pass halo cleanup), sandwiched transition smudges, black iris bleeds, and jagged open rim seams while keeping closed micro-loops crisp.
+  - Replaced full-grid per-region scans in rim regularization & path completion with O(N) `ndi.find_objects` bounding-box indexing (100% bit-exact, saving ~25s on full-res posters even in pure Python).
+- **Dual-Track Portable C++17 Native Accelerator + 100% Preserved Python Reference (`core/subpixel_accel_cpp.cpp`, `core/subpixel_accel_cpp.py`, `core/_subpixel_accel_cpp.dll`)**:
+  - Accelerates 7 stable low-level math/graph/geometry kernels in portable baseline x86-64 C++17 (`-target x86_64-windows-gnu -mcpu=x86_64 -O3 -std=c++17`, zero AVX/SIGILL, zero external runtime DLLs): boundary-blocked diffusion, bilinear AA unmixing, Phase-F1 atomic face growing (`11×`), 4-connected RAG extraction, First-Class-Line S-CIELAB Mumford-Shah merge (`4.3×`), planar half-edge graph + fine-rim fairing + T-junction relaxation (`~15×`), and batch `L/A/Q/C` multi-primitive fitting with exact shoelace loop area (`~22×`).
+  - Full `896×1344` poster conversion drops from `~75s` -> `46.7s` (pure Python bbox-optimized) -> **`25.7s`** (C++17 default, `46.25 dB` visual parity vs pure Python).
+  - Every pure-Python reference implementation remains 100% intact for future algorithm iteration — set `LUMINA_DISABLE_CPP=1` or `LIMTVEC_DISABLE_CPP=1` to switch back to pure Python at any time.
+- **Pure Flat-Color Stepped Gradients & Native Lumina Layer Studio Conversion (`core/vectorizer.py`, `core/deblur_quant.py`, `cli.py`)**:
+  - Defaults to pure flat-color stepped gradients (`solid`, `低 ≤3 / 中 ≤5 / 高 ≤8 / 极致 ≤14` 阶) with in-domain smoothed PCA banding for `ultra` (`-59%` region bloat on smooth skin/hair shading).
+  - Adds `output_profile="lumina"`: strictly top-level `<path>` elements (zero `<g>`, zero `<defs>`, zero gradient tags), byte-exact Lumina fast-strip `qq3d-gap-filler` (`stroke-width="2"`, `100%` hit rate) or zero-stroke pure 3D SVG (`gap_filler_width=0.0`, ~`1.2 MB` on `STAR`), 4-connected micro-speck absorption & curved-arc area validation (`0` zero-area `area_collapse` loops), and reversed underlay draw order (`+2.2 dB` synthetic PSNR).
+- **WebUI Studio Fixes (`index.html`, `webui.py`)**:
+  - Hides the experimental true SVG gradient card in the frontend (locked cleanly to pure flat-color stepped gradients with Lumina native adaptation).
+  - Fixes intermittent history record deletion failure: moves `.hist-del` cleanly inside the card (eliminating overflow clipping & hover flicker), prevents out-of-order polling races, handles Windows file-lock `PermissionError` gracefully on `DELETE /api/job`, resets stage/download state & stops polling on active-job deletion, and fixes UTF-8 Chinese filename mojibake in multipart uploads.
+
+---
+
 ## [3.0.2] - 2026-12-09 — Fix Real-CUGAN DirectML Tile Corruption & Full RGBA Transparency Preservation
 - **Fix Blue/Purple Tiled Corruption on Windows DirectML (`core/preprocess.py`, `core/line_net.py`)**:
   - `DmlExecutionProvider` miscompiled Real-CUGAN opset-17 preprocessing models (`realcugan_*.onnx`) into blue/purple corrupted tiles on images that triggered auto de-patina restoration (`patina_score >= 0.24`), whereas `boundary_contour_v4.onnx` stays bit-accurate (`max_abs_diff = 1.4e-5`) on DirectML.

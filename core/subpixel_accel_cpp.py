@@ -1,6 +1,12 @@
 """Python `ctypes` bindings & portable baseline x86-64 auto-builder for `core/_subpixel_accel_cpp.dll`.
 
-Compiles with `-target x86_64-windows-gnu -mcpu=x86_64 -shared -O3 -std=c++17` (via `ziglang` if
+Dual-track architecture:
+  - Every C++17 kernel mirrors a 100% readable pure-Python reference implementation kept intact in `core/`.
+  - Native C++17 DLL acceleration is enabled by default whenever `_subpixel_accel_cpp.dll` (or `.so`) is available.
+  - Set `LUMINA_DISABLE_CPP=1` or `LIMTVEC_DISABLE_CPP=1` to force 100% pure-Python mode at any time
+    for algorithm development, debugging, or bit-parity verification.
+
+Compiles with `-target x86_64-windows-gnu -mcpu=x86_64 -shared -O3 -g0 -std=c++17` (via `ziglang` if
 rebuilding locally) so the prebuilt DLL runs portably on EVERY x86-64 CPU with zero AVX/SIGILL!
 """
 from __future__ import annotations
@@ -23,6 +29,13 @@ _TRIED = False
 _LOCK = threading.Lock()
 
 
+def _is_cpp_disabled_by_env() -> bool:
+    return (
+        os.environ.get("LUMINA_DISABLE_CPP") == "1"
+        or os.environ.get("LIMTVEC_DISABLE_CPP") == "1"
+    )
+
+
 def _setup_signatures(lib: ctypes.CDLL) -> None:
     c_p_i32 = ctypes.POINTER(ctypes.c_int32)
     c_p_i64 = ctypes.POINTER(ctypes.c_int64)
@@ -30,21 +43,17 @@ def _setup_signatures(lib: ctypes.CDLL) -> None:
     c_p_f32 = ctypes.POINTER(ctypes.c_float)
     c_p_f64 = ctypes.POINTER(ctypes.c_double)
 
-    lib.potts_mrf_refine_2x_c.argtypes = [
-        c_p_i32, c_p_f32, c_p_f32, c_p_f32,
-        ctypes.c_int, ctypes.c_int, ctypes.c_int,
-        ctypes.c_float, ctypes.c_float, ctypes.c_int,
-    ]
-    lib.potts_mrf_refine_2x_c.restype = None
-
+    # 1. Boundary-blocked conductance diffusion
     lib.diffuse_level_c.argtypes = [
         c_p_f32, c_p_f32, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float,
     ]
     lib.diffuse_level_c.restype = None
 
+    # 2. Exact planar half-edge graph + subpixel & smooth T-junction relaxation
     lib.extract_planar_graph_c.argtypes = [
         c_p_i32, c_p_f32, c_p_f32, c_p_f32, c_p_f32, c_p_f32,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_double, ctypes.c_int,
     ]
     lib.extract_planar_graph_c.restype = ctypes.c_void_p
 
@@ -53,7 +62,7 @@ def _setup_signatures(lib: ctypes.CDLL) -> None:
 
     lib.planar_copy_data_c.argtypes = [
         ctypes.c_void_p,
-        c_p_i32, c_p_f64, c_p_u8, c_p_i32, c_p_i32, c_p_u8, c_p_u8,
+        c_p_i32, c_p_f64, c_p_u8, c_p_i32, c_p_i32, c_p_u8, c_p_u8, c_p_u8,
         c_p_i32, c_p_i32, c_p_i32,
     ]
     lib.planar_copy_data_c.restype = None
@@ -61,8 +70,9 @@ def _setup_signatures(lib: ctypes.CDLL) -> None:
     lib.planar_free_c.argtypes = [ctypes.c_void_p]
     lib.planar_free_c.restype = None
 
+    # 3. Batch multi-primitive shared-chain fitter (`L`, `A`, `Q`, `C`) + shoelace area
     lib.fit_all_shared_chains_c.argtypes = [
-        ctypes.c_int, c_p_i32, c_p_f64, c_p_u8, c_p_u8, c_p_u8, ctypes.c_double,
+        ctypes.c_int, c_p_i32, c_p_f64, c_p_u8, c_p_u8, c_p_u8, c_p_u8, ctypes.c_double,
     ]
     lib.fit_all_shared_chains_c.restype = ctypes.c_void_p
 
@@ -70,12 +80,50 @@ def _setup_signatures(lib: ctypes.CDLL) -> None:
     lib.fit_get_info_c.restype = None
 
     lib.fit_copy_data_c.argtypes = [
-        ctypes.c_void_p, c_p_f64, c_p_f64, c_p_i32, c_p_i32, ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.c_void_p, c_p_f64, c_p_f64, c_p_f64, c_p_i32, c_p_i32, ctypes.c_char_p, ctypes.c_char_p,
     ]
     lib.fit_copy_data_c.restype = None
 
     lib.fit_free_c.argtypes = [ctypes.c_void_p]
     lib.fit_free_c.restype = None
+
+    # 4. Plateau-guarded tangential-smoothed bilinear AA unmixing
+    lib.unmix_aa_edges_c.argtypes = [
+        c_p_u8, c_p_f32, c_p_f32, c_p_f32, c_p_f32, c_p_f32, c_p_u8,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float, c_p_u8,
+    ]
+    lib.unmix_aa_edges_c.restype = None
+
+    # 5. Phase F1 V5-wall-blocked atomic face growing
+    lib.grow_atomic_faces_c.argtypes = [
+        c_p_f32, c_p_f32, c_p_f32, c_p_f32, c_p_u8, c_p_u8,
+        ctypes.c_int, ctypes.c_int,
+        ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+        c_p_i32,
+    ]
+    lib.grow_atomic_faces_c.restype = ctypes.c_int32
+
+    # 6. Fast 4-connected RAG & perimeter extraction
+    lib.extract_rag_c.argtypes = [c_p_i32, c_p_f32, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    lib.extract_rag_c.restype = ctypes.c_void_p
+
+    lib.rag_get_count_c.argtypes = [ctypes.c_void_p]
+    lib.rag_get_count_c.restype = ctypes.c_int32
+
+    lib.rag_copy_data_c.argtypes = [ctypes.c_void_p, c_p_i32, c_p_i32, c_p_i32, c_p_f64, c_p_i64]
+    lib.rag_copy_data_c.restype = None
+
+    lib.rag_free_c.argtypes = [ctypes.c_void_p]
+    lib.rag_free_c.restype = None
+
+    # 7. First-Class-Line + Bayesian S-CIELAB Mumford-Shah merge
+    lib.mumford_shah_scielab_merge_c.argtypes = [
+        c_p_i32, c_p_u8, c_p_f32, c_p_u8, c_p_u8,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+        ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+    ]
+    lib.mumford_shah_scielab_merge_c.restype = ctypes.c_int32
 
 
 def build_dll(force: bool = False) -> Path:
@@ -93,7 +141,7 @@ def build_dll(force: bool = False) -> Path:
             cmd = [
                 sys.executable, "-m", "ziglang", "c++",
                 "-target", "x86_64-windows-gnu", "-mcpu=x86_64",
-                "-shared", "-O3", "-std=c++17",
+                "-shared", "-O3", "-g0", "-std=c++17",
                 str(src), "-o", str(tmp),
             ]
         else:
@@ -115,7 +163,7 @@ def build_dll(force: bool = False) -> Path:
 
 def _get_dll() -> ctypes.CDLL | None:
     global _DLL, _TRIED
-    if os.environ.get("LUMINA_DISABLE_CPP") == "1":
+    if _is_cpp_disabled_by_env():
         return None
     if _DLL is not None:
         return _DLL
@@ -151,36 +199,6 @@ def is_cpp_available() -> bool:
     return _get_dll() is not None
 
 
-def potts_mrf_refine_2x_cpp(
-    pal_grid: np.ndarray,
-    lab_w: np.ndarray,
-    pal_w: np.ndarray,
-    bnd_2x: np.ndarray,
-    *,
-    lam_flat: float = 0.0075,
-    lam_edge: float = 0.0007,
-    n_iters: int = 4,
-) -> np.ndarray | None:
-    lib = _get_dll()
-    if lib is None:
-        return None
-    h2, w2 = pal_grid.shape
-    n_pal = len(pal_w)
-    grid = np.ascontiguousarray(pal_grid, dtype=np.int32).copy()
-    lw = np.ascontiguousarray(lab_w, dtype=np.float32)
-    pw = np.ascontiguousarray(pal_w, dtype=np.float32)
-    bnd = np.ascontiguousarray(bnd_2x, dtype=np.float32)
-    lib.potts_mrf_refine_2x_c(
-        grid.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        lw.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        pw.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        bnd.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        int(h2), int(w2), int(n_pal),
-        float(lam_flat), float(lam_edge), int(n_iters),
-    )
-    return grid
-
-
 def diffuse_level_cpp(
     img: np.ndarray,
     bnd: np.ndarray,
@@ -203,6 +221,172 @@ def diffuse_level_cpp(
     return cur
 
 
+def unmix_aa_edges_cpp(
+    sr_2x: np.ndarray,
+    bnd_2x: np.ndarray,
+    nx: np.ndarray,
+    ny: np.ndarray,
+    glen: np.ndarray,
+    *,
+    ink_center_2x: np.ndarray | None = None,
+    skel_2x: np.ndarray | None = None,
+    iters: int = 2,
+    plateau_ratio: float = 0.06,
+) -> np.ndarray | None:
+    lib = _get_dll()
+    if lib is None:
+        return None
+    h2, w2 = sr_2x.shape[:2]
+    sr_c = np.ascontiguousarray(sr_2x, dtype=np.uint8)
+    bnd_c = np.ascontiguousarray(bnd_2x, dtype=np.float32)
+    nx_c = np.ascontiguousarray(nx, dtype=np.float32)
+    ny_c = np.ascontiguousarray(ny, dtype=np.float32)
+    gl_c = np.ascontiguousarray(glen, dtype=np.float32)
+    ic_c = np.ascontiguousarray(ink_center_2x, dtype=np.float32) if ink_center_2x is not None else None
+    sk_c = np.ascontiguousarray(skel_2x.astype(np.uint8), dtype=np.uint8) if skel_2x is not None else None
+    out = np.empty((h2, w2, 3), dtype=np.uint8)
+    null_f32 = ctypes.POINTER(ctypes.c_float)()
+    null_u8 = ctypes.POINTER(ctypes.c_uint8)()
+    lib.unmix_aa_edges_c(
+        sr_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        bnd_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        nx_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        ny_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        gl_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        ic_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if ic_c is not None else null_f32,
+        sk_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if sk_c is not None else null_u8,
+        int(h2), int(w2), int(iters), float(plateau_ratio),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+    )
+    return out
+
+
+def grow_atomic_faces_cpp(
+    plab_w: np.ndarray,
+    sr_srgb: np.ndarray,
+    bnd_2x: np.ndarray,
+    ic_2x: np.ndarray | None,
+    *,
+    skel_2x: np.ndarray | None = None,
+    stroke_body_2x: np.ndarray | None = None,
+    tau_step: float = 0.040,
+    tau_diam: float = 0.036,
+    tau_ridge_diam: float = 0.150,
+    wall_bnd_thr: float = 0.45,
+    ridge_ic_protect: float = 0.26,
+) -> tuple[np.ndarray, int] | None:
+    lib = _get_dll()
+    if lib is None:
+        return None
+    h2, w2 = bnd_2x.shape
+    pl_c = np.ascontiguousarray(plab_w, dtype=np.float32)
+    sr_c = np.ascontiguousarray(sr_srgb, dtype=np.float32)
+    bnd_c = np.ascontiguousarray(bnd_2x, dtype=np.float32)
+    ic_c = np.ascontiguousarray(ic_2x, dtype=np.float32) if ic_2x is not None else None
+    sk_c = np.ascontiguousarray(skel_2x.astype(np.uint8), dtype=np.uint8) if skel_2x is not None else None
+    bd_c = np.ascontiguousarray(stroke_body_2x.astype(np.uint8), dtype=np.uint8) if stroke_body_2x is not None else None
+    out_face = np.empty((h2, w2), dtype=np.int32)
+    null_f32 = ctypes.POINTER(ctypes.c_float)()
+    null_u8 = ctypes.POINTER(ctypes.c_uint8)()
+    n_faces = int(
+        lib.grow_atomic_faces_c(
+            pl_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            sr_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            bnd_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ic_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if ic_c is not None else null_f32,
+            sk_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if sk_c is not None else null_u8,
+            bd_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if bd_c is not None else null_u8,
+            int(h2), int(w2),
+            float(tau_step), float(tau_diam), float(tau_ridge_diam),
+            float(wall_bnd_thr), float(ridge_ic_protect),
+            out_face.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        )
+    )
+    return out_face, n_faces
+
+
+def extract_rag_and_perim_cpp(
+    face_id: np.ndarray,
+    v4_edge: np.ndarray | None,
+    n_faces: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    lib = _get_dll()
+    if lib is None:
+        return None
+    h2, w2 = face_id.shape
+    f_c = np.ascontiguousarray(face_id, dtype=np.int32)
+    e_c = np.ascontiguousarray(v4_edge, dtype=np.float32) if v4_edge is not None else None
+    null_f32 = ctypes.POINTER(ctypes.c_float)()
+    handle = lib.extract_rag_c(
+        f_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        e_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if e_c is not None else null_f32,
+        int(h2), int(w2), int(n_faces),
+    )
+    if not handle:
+        return None
+    try:
+        ne = int(lib.rag_get_count_c(handle))
+        ea = np.empty(ne, dtype=np.int32)
+        eb = np.empty(ne, dtype=np.int32)
+        cnt = np.empty(ne, dtype=np.int32)
+        b_sum = np.empty(ne, dtype=np.float64)
+        perim = np.empty(n_faces, dtype=np.int64)
+        lib.rag_copy_data_c(
+            handle,
+            ea.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            eb.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            cnt.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            b_sum.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            perim.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        )
+    finally:
+        lib.rag_free_c(handle)
+    return ea, eb, cnt, b_sum, perim
+
+
+def mumford_shah_scielab_merge_cpp(
+    face_id: np.ndarray,
+    sr_clean: np.ndarray,
+    v4_edge: np.ndarray,
+    skel_u8: np.ndarray,
+    body_u8: np.ndarray,
+    n_faces: int,
+    *,
+    jnd_base: float,
+    r_fovea: float,
+    a_ricco: float,
+    bnd_alpha: float,
+    along_stroke_mult: float,
+    sigma_L: float,
+    sigma_C: float,
+    y_flare: float,
+    y_mesopic: float,
+) -> tuple[np.ndarray, int] | None:
+    lib = _get_dll()
+    if lib is None:
+        return None
+    h2, w2 = face_id.shape
+    out_face = np.ascontiguousarray(face_id, dtype=np.int32).copy()
+    sr_c = np.ascontiguousarray(sr_clean, dtype=np.uint8)
+    v4_c = np.ascontiguousarray(v4_edge, dtype=np.float32)
+    sk_c = np.ascontiguousarray(skel_u8, dtype=np.uint8)
+    bd_c = np.ascontiguousarray(body_u8, dtype=np.uint8)
+    new_n = int(
+        lib.mumford_shah_scielab_merge_c(
+            out_face.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            sr_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            v4_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            sk_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            bd_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            int(h2), int(w2), int(n_faces),
+            float(jnd_base), float(r_fovea), float(a_ricco), float(bnd_alpha),
+            float(along_stroke_mult), float(sigma_L), float(sigma_C),
+            float(y_flare), float(y_mesopic),
+        )
+    )
+    return out_face, new_n
+
+
 def extract_subpixel_planar_graph_cpp(
     reg_2x: np.ndarray,
     sr_orig_2x: np.ndarray,
@@ -211,6 +395,8 @@ def extract_subpixel_planar_graph_cpp(
     reg_gray: np.ndarray | None = None,
     reg_plab: np.ndarray | None = None,
     n_taubin: int = 8,
+    disp_scale: float = 1.0,
+    preserve_fine_rims: bool = False,
 ) -> PlanarGraph | None:
     lib = _get_dll()
     if lib is None:
@@ -219,13 +405,13 @@ def extract_subpixel_planar_graph_cpp(
     n_reg = int(reg_2x.max()) + 1
 
     reg_c = np.ascontiguousarray(reg_2x, dtype=np.int32)
+    sr_gray_raw = (
+        0.299 * sr_orig_2x[:, :, 0].astype(np.float32)
+        + 0.587 * sr_orig_2x[:, :, 1].astype(np.float32)
+        + 0.114 * sr_orig_2x[:, :, 2].astype(np.float32)
+    ) / 255.0
     sr_gray = np.ascontiguousarray(
-        (
-            0.299 * sr_orig_2x[:, :, 0].astype(np.float32)
-            + 0.587 * sr_orig_2x[:, :, 1].astype(np.float32)
-            + 0.114 * sr_orig_2x[:, :, 2].astype(np.float32)
-        )
-        / 255.0,
+        cv2.GaussianBlur(sr_gray_raw, (0, 0), 0.65, borderType=cv2.BORDER_REPLICATE),
         dtype=np.float32,
     )
     cor_2x = np.ascontiguousarray(cv2.resize(v4.corner.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR), dtype=np.float32)
@@ -243,6 +429,7 @@ def extract_subpixel_planar_graph_cpp(
         rg_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if rg_arr is not None else null_f32,
         rp_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if rp_arr is not None else null_f32,
         int(h2), int(w2), int(n_reg), int(n_taubin),
+        float(disp_scale), 1 if preserve_fine_rims else 0,
     )
     if not handle:
         return None
@@ -266,6 +453,7 @@ def extract_subpixel_planar_graph_cpp(
         c_rl = np.empty(max(nc, 1), dtype=np.int32)
         c_cls = np.empty(max(nc, 1), dtype=np.uint8)
         c_soft = np.empty(max(nc, 1), dtype=np.uint8)
+        c_fine = np.empty(max(nc, 1), dtype=np.uint8)
         r_lp_off = np.empty(n_reg + 1, dtype=np.int32)
         lp_cid_off = np.empty(nl + 1, dtype=np.int32)
         lp_cids = np.empty(max(nlc, 1), dtype=np.int32)
@@ -279,6 +467,7 @@ def extract_subpixel_planar_graph_cpp(
             c_rl.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
             c_cls.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
             c_soft.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            c_fine.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
             r_lp_off.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
             lp_cid_off.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
             lp_cids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
@@ -292,6 +481,7 @@ def extract_subpixel_planar_graph_cpp(
     rl_l = c_rl.tolist()
     cls_l = c_cls.tolist()
     soft_l = c_soft.tolist()
+    fine_l = c_fine.tolist()
     c_cor_bool = c_cor.astype(bool)
     for i in range(nc):
         p0, p1 = off_l[i], off_l[i + 1]
@@ -304,6 +494,7 @@ def extract_subpixel_planar_graph_cpp(
                 is_closed=bool(cls_l[i]),
                 corner_flags=c_cor_bool[p0:p1],
                 is_soft_grad=bool(soft_l[i]),
+                is_fine_rim=bool(fine_l[i]),
             )
         )
 
@@ -331,10 +522,14 @@ def fit_all_shared_chains_cpp(
     chains: list[SharedChain],
     *,
     tol: float = 0.30,
-) -> tuple[dict[int, tuple[tuple[float, float], str]], dict[int, tuple[tuple[float, float], str]], Counter[str]]:
+) -> tuple[
+    dict[int, tuple[tuple[float, float], str, float]],
+    dict[int, tuple[tuple[float, float], str, float]],
+    Counter[str],
+] | None:
     lib = _get_dll()
     if lib is None:
-        raise RuntimeError("C++ accelerator DLL unavailable")
+        return None
     nc = len(chains)
     if nc == 0:
         return {}, {}, Counter()
@@ -350,6 +545,7 @@ def fit_all_shared_chains_cpp(
     cor_flat = np.empty(max(acc, 1), dtype=np.uint8)
     cls_arr = np.empty(nc, dtype=np.uint8)
     soft_arr = np.empty(nc, dtype=np.uint8)
+    fine_arr = np.empty(nc, dtype=np.uint8)
 
     for i, ch in enumerate(chains):
         p0, p1 = int(pt_offsets[i]), int(pt_offsets[i + 1])
@@ -357,6 +553,7 @@ def fit_all_shared_chains_cpp(
         cor_flat[p0:p1] = ch.corner_flags.astype(np.uint8)
         cls_arr[i] = 1 if ch.is_closed else 0
         soft_arr[i] = 1 if ch.is_soft_grad else 0
+        fine_arr[i] = 1 if ch.is_fine_rim else 0
 
     handle = lib.fit_all_shared_chains_c(
         int(nc),
@@ -365,10 +562,11 @@ def fit_all_shared_chains_cpp(
         cor_flat.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
         cls_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
         soft_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        fine_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
         float(tol),
     )
     if not handle:
-        raise RuntimeError("fit_all_shared_chains_c returned null")
+        return None
     try:
         cmd4 = np.zeros(4, dtype=np.int64)
         fwd_bytes = ctypes.c_int32(0)
@@ -384,6 +582,7 @@ def fit_all_shared_chains_cpp(
 
         fwd_starts = np.empty((nc, 2), dtype=np.float64)
         rev_starts = np.empty((nc, 2), dtype=np.float64)
+        fwd_shoe = np.empty(nc, dtype=np.float64)
         fwd_off = np.empty(nc + 1, dtype=np.int32)
         rev_off = np.empty(nc + 1, dtype=np.int32)
         fwd_buf = ctypes.create_string_buffer(max(fb, 1))
@@ -393,6 +592,7 @@ def fit_all_shared_chains_cpp(
             handle,
             fwd_starts.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
             rev_starts.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            fwd_shoe.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
             fwd_off.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
             rev_off.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
             fwd_buf,
@@ -407,13 +607,15 @@ def fit_all_shared_chains_cpp(
     ro_l = rev_off.tolist()
     fs_l = fwd_starts.tolist()
     rs_l = rev_starts.tolist()
+    sh_l = fwd_shoe.tolist()
 
-    fitted_fwd: dict[int, tuple[tuple[float, float], str]] = {}
-    fitted_rev: dict[int, tuple[tuple[float, float], str]] = {}
+    fitted_fwd: dict[int, tuple[tuple[float, float], str, float]] = {}
+    fitted_rev: dict[int, tuple[tuple[float, float], str, float]] = {}
     for i, ch in enumerate(chains):
         cid = ch.chain_id
-        fitted_fwd[cid] = ((fs_l[i][0], fs_l[i][1]), fwd_str[fo_l[i] : fo_l[i + 1]])
-        fitted_rev[cid] = ((rs_l[i][0], rs_l[i][1]), rev_str[ro_l[i] : ro_l[i + 1]])
+        s_val = float(sh_l[i])
+        fitted_fwd[cid] = ((fs_l[i][0], fs_l[i][1]), fwd_str[fo_l[i] : fo_l[i + 1]], s_val)
+        fitted_rev[cid] = ((rs_l[i][0], rs_l[i][1]), rev_str[ro_l[i] : ro_l[i + 1]], -s_val)
 
     cnt = Counter()
     for idx_k, name in enumerate(("L", "A", "Q", "C")):

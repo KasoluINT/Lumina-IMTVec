@@ -1,31 +1,32 @@
-# Lumina-IMTVec · Subpixel-Vec (v3.0.0)
+# Lumina-IMTVec · Subpixel-Vec (v3.1.0)
 
-**Lumina-IMTVec v3.0.0**（下级工程：`Lumina-Subpixel-Vec`）是全新架构重构的**亚像素共享边界平面矢量化引擎**。
+**Lumina-IMTVec v3.1.0**（下级工程：`Lumina-Subpixel-Vec`）是面向动漫插画、平涂立绘与 **Lumina Layer Studio（3D 多色浮雕/透光片）** 深度适配的**亚像素共享边界平面矢量化引擎**。
 
-相比 v2.x 双层独立墨线方案，v3.0.0 彻底移除独立墨线提取与骨架限宽逻辑，**仅依托一阶 V4 神经边界场 (`boundary_contour_v4.onnx`) 与原图超分去噪预处理 (`Real-CUGAN`)**，通过单层统一共享边界平面拓扑拟合实现高还原度、平滑曲线与可控渐变分阶的 SVG 输出。
+v3.1.0 升级为 **V5 双阶段线条骨架神经网络 (`line_boundary_v5.onnx` + `line_refiner_v5_stage2.onnx`) + 轻量级自适应元参数 ONNX 预测器 (`meta_param_predictor.onnx`, `1.37 KB`) + Real-CUGAN 包浆修复预处理**，默认输出**纯平涂渐变分阶、顶层零 `<g>` 扁平共享边界 SVG**，兼顾浏览器无缝显示与 Lumina Studio 原生极速转换。
 
 ---
 
 ## 核心特性
 
-- **一阶 V4 CNN 引导亚像素共享边界拓扑**
-  - CIE 线性趾部（linear-toe）OKLab 感知空间 + 调色板去重，彻底消除纯黑噪点碎裂；
-  - 边界阻断双尺度金字塔各向异性梯度扩散，抹平厚涂/JPEG 斑驳同时 100% 保护发丝、瞳孔与细线；
-  - 先平滑后检角 + 原始 2× 图像双线性 50% 等值线亚像素拉齐 + 耦合式 T 结点主轮廓平滑；
-  - 共享链级 `L`（直线）/ `A`（圆弧）/ `Q`（二次贝塞尔）/ `C`（三次贝塞尔）多图元拟合与解析精确反转，实现零重叠拓扑拼合。
-- **四档单区渐变分阶控制（低 / 中 / 高 / 极致）**
-  - **低 (`low`)**：单块渐变区域最多 **≤ 3 阶**（赛璐璐硬分层 / 3D 分色友好）；
+- **V5 双阶段线条骨架保护 + S-CIELAB 亚像素共享边界拓扑**
+  - 一阶 V5 网络精准区分真线条与渐变过渡，将发丝、轮廓、彩色描边列为“一等公民”；二阶几何细化器清理低置信云雾并补强弱线条；
+  - CIE 线性趾部 OKLab 感知合并 + 逆 PSF 去溢色填色 + 等宽描边规整与两趟暗晕/外缘毛刺净化，解决霓虹/彩带描边断裂、串色与杂点问题；
+  - 共享链级 `L`（直线）/ `A`（圆弧）/ `Q`（二次贝塞尔）/ `C`（三次贝塞尔）多图元拟合与解析精确反转，实现零重叠、零空路径拓扑拼合。
+- **尺度与画质自适应元参数推理（Scheme 1 + Scheme 2 ONNX）**
+  - 自动提取 16 维物理特征（实测笔画宽、包浆评分、暗晕占比、色熵等），并通过 `1.37 KB` 岭回归残差 ONNX 模型（`< 0.001 ms/图`）自动调节 10 维连续阈值，无需针对单图手工调参。
+- **四档单区纯平涂渐变分阶控制（低 / 中 / 高 / 极致）**
+  - **低 (`low`)**：单块渐变区域最多 **≤ 3 阶**（赛璐璐硬分层 / 3D 打印精简友好）；
   - **中 (`medium`)**：单块渐变区域最多 **≤ 5 阶**（均衡柔和动漫分层）；
   - **高 (`high`，默认)**：单块渐变区域最多 **≤ 8 阶**（细腻腮红、肌肤与发丝）；
-  - **极致 (`ultra`)**：单块渐变区域最多 **≤ 14 阶**（局部 1D 色彩 PCA 微阶细分 / 最多 12 色标真渐变）。
-- **双渐变输出模式 + 跨浏览器无缝渲染**
-  - **纯色平滑分层 (`solid`)**：严格纯色 `<path fill="#...">`，零 `<defs>` 渐变标签，100% 兼容平面分色与 3D 打印；
-  - **真 SVG 矢量渐变 (`svg_gradient`)**：三阶段 V4 软缝验证合并（穹顶高光优先 → O(1) 2D 线性 RAG → 多色标收口），输出标准 SVG 1.1 `<linearGradient>` 与 PCA 椭圆 `<radialGradient>`；
-  - **无缝抗锯齿补缝底层 (`gap_filler_width=1.0`)**：消除内置浏览器/WebView 共享边界抗锯齿细缝，且 WebUI 支持一键剥离描边导出纯填充零描边 SVG。
-- **可移植 C++17 原生加速 (`_subpixel_accel_cpp.dll`)**
-  - 采用 `-target x86_64-windows-gnu -mcpu=x86_64` 基准指令集编译（零 AVX/SIGILL 崩溃），加速 Potts MRF、边界阻断扩散、平面半边拓扑图与 T 结点平滑、多图元拟合，非 ONNX 阶段提速 15×–37×（附自动纯 Python 回退）。
-- **全新重设计的现代 WebUI + CLI**
-  - 支持拖拽/`Ctrl+V` 粘贴上传、真 400%+ 矢量重栅格化缩放、拉帘对比、共享拓扑线框视图、历史记录持久化与非阻塞 GitHub 更新提醒。
+  - **极致 (`ultra`)**：单块渐变区域最多 **≤ 14 阶**（域内平滑 1D 色彩 PCA 微阶色带，丝滑无噪斑）。
+- **Lumina Layer Studio 原生转换适配 (`output_profile="lumina"`)**
+  - 严格输出顶层扁平 `<path fill="#rrggbb" fill-rule="evenodd" stroke="none"/>`（零 `<g>`、零 `<defs>`、零 `<linearGradient>`/`<radialGradient>`、零退化零面积回路），直接命中 Lumina 原生 C++ `lumina-svg-core` 与 `_try_parse_strict_top_level_path_svg` 极速路径；
+  - 默认双兼容补缝底层严格对齐 Lumina 字节级快剥模板（`qq3d-gap-filler`，`stroke-width="2"`），浏览零白缝且导入自动剥离；WebUI 同时支持一键下载 **「Lumina 零描边 SVG」**（零描边、体积减半）。
+- **双轨架构：便携 x86-64 C++17 底层加速 + 100% 保留纯 Python 参考实现**
+  - 内置零外部依赖、零 AVX 兼容风险的便携 `x86_64` C++17 加速库（`core/_subpixel_accel_cpp.dll`，仅依赖 Windows 系统 UCRT），覆盖扩散、AA 去混、F1 原子面生长、RAG 邻接、S-CIELAB Mumford-Shah 合并、平面拓扑图平滑与批量 `L/A/Q/C` 拟合 7 个稳定底层内核；全尺寸 `896×1344` 动漫海报耗时从 `~75s` 降至 **`~25.7s`**（与纯 Python 渲染一致性 `46.25 dB`）；
+  - 所有算法模块完整保留纯 Python 参考代码，后续迭代可随时通过环境变量 `LUMINA_DISABLE_CPP=1` 或 `LIMTVEC_DISABLE_CPP=1` 一键切换纯 Python 模式进行调试与对比验证。
+- **现代 WebUI + CLI**
+  - 支持拖拽 / `Ctrl+V` 粘贴上传、真 400%+ 矢量重栅格化缩放、拉帘对比、共享拓扑线框视图、可靠的历史记录管理与多源回退的非阻塞 GitHub 更新提醒。
 
 ---
 
@@ -36,14 +37,16 @@
 ### 命令行调用（CLI）
 
 ```bash
-python cli.py input.png -o output.svg --tier high --gradient svg_gradient --gap-filler 1.0 --preprocess auto
+python cli.py input.png -o output.svg --tier high --gradient solid --profile lumina --gap-filler 0 --preprocess auto
 ```
 
 | 参数 | 可选值 | 默认值 | 说明 |
 | :--- | :--- | :---: | :--- |
-| `--tier` | `low` / `medium` / `high` / `ultra` | `high` | 单区渐变最多分阶档位（≤3 / ≤5 / ≤8 / ≤14 阶） |
-| `--gradient` | `solid` / `svg_gradient` | `svg_gradient` | 纯色平滑分层 或 真 SVG 线性/椭圆径向渐变 |
-| `--gap-filler` | 浮点数（如 `1.0` / `0.0`） | `1.0` | 抗锯齿无缝补缝底层宽；`0.0` 为纯填充无描边 |
+| `--tier` | `low` / `medium` / `high` / `ultra` | `high` | 单区纯平涂渐变最多分阶档位（≤3 / ≤5 / ≤8 / ≤14 阶） |
+| `--gradient` | `solid` / `svg_gradient` | `solid` | 默认纯平涂渐变（Lumina 原生适配）；可选真 SVG 矢量渐变 |
+| `--profile` | `auto` / `lumina` / `standard` | `auto` | `solid` 自动启用 `lumina` 顶层零 `<g>` 原生结构 |
+| `--auto-params` | `model` / `heuristic` / `off` | `model` | 自适应元参数模式（ONNX 预测器 / 物理规则 / 固定基线） |
+| `--gap-filler` | 浮点数（如 `1.0` / `0.0`） | `1.0` | `>0` 输出 Lumina 快剥防缝底层；`0.0` 为纯零描边 3D SVG |
 | `--preprocess` | `auto` / `light` / `heavy` / `off` | `auto` | Real-CUGAN 超分去噪预处理模式 |
 
 ---

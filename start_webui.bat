@@ -4,7 +4,7 @@ setlocal EnableExtensions
 cd /d "%~dp0"
 
 echo ====================================================================
-echo   Lumina-IMTVec - Subpixel-Vec Studio v3.0.0 (C++17 Accelerated)
+echo   Lumina-IMTVec - Subpixel-Vec Studio v3.1.0 (V5 + C++17 + Lumina Native)
 echo ====================================================================
 
 set "VENV_PY=%~dp0.venv\Scripts\python.exe"

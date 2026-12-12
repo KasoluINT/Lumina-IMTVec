@@ -1,7 +1,7 @@
 [project]
 name = "lumina-imtvec"
-version = "3.0.2"
-description = "Lumina-IMTVec (Subpixel-Vec v3.0): Stage-1 V4 CNN guided subpixel shared-boundary planar SVG vectorization engine with L/A/Q/C fitting & elliptical SVG gradients"
+version = "3.1.0"
+description = "Lumina-IMTVec (Subpixel-Vec v3.1): V5 Two-Stage Line-Boundary CNN + Adaptive ONNX Meta-Parameter Predictor + Lumina Layer Studio Native Flat-Gradient Planar SVG Engine"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

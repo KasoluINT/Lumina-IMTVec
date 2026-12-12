@@ -1,13 +1,46 @@
-"""Neural-guided monotonic AA/blur unmixing, uniform weak-area OKLab palette,
-Potts MRF spatial regularization, and vectorized Rate-Distortion RAG merging
-(unified single-layer planar segmentation, no separate ink layer)."""
+"""Stage 3 unified single-layer planar segmentation orchestrator (100% readable Python).
+
+Pipeline at 2x resolution (V5 7+2ch CNN Skeleton First-Class Citizens + Plan A Bayesian S-CIELAB):
+  1. Two-scale pyramid V5-blocked anisotropic diffusion inside smooth interiors (`sr_base`)
+  2. CNN Topological Line Skeleton Extraction (`core/line_skeleton.py`): elevates lines, hairlines
+     & outlines to First-Class Citizens (`skel_2x` & `stroke_body_2x`)
+  3. Plateau-guarded bilinear AA unmixing along V5 normal (100% protects `skel_2x`)
+  4. Phase F1 (`core/atomic_faces.py`): V5-wall-blocked atomic faces with First-Class stroke isolation
+  5. Plan A (`core/perceptual_merge.py`): First-Class Line + Bayesian S-CIELAB Mumford-Shah merge
+     + optical colinear AA-sliver split + Pass-2 convergence
+  6. Pure Color & Palette (`core/inverse_color.py`): matrix-free inverse-PSF color reconstruction
+     + O(P) Mesopic CIEDE2000 perceptual palette consolidation
+  7. Per-gradient-domain step cap / Ultra PCA sub-stratification (`低3 / 中5 / 高8 / 极致14`)
+"""
 from __future__ import annotations
 
+import heapq
 import cv2
 import numpy as np
+from scipy import ndimage as ndi
 from skimage.measure import label as sk_label
 
-from .cavity_color import oklab_to_srgb_u8, srgb_to_oklab, srgb_to_toe_oklab
+from .atomic_faces import grow_atomic_faces_2x
+from .cavity_color import srgb_to_toe_oklab
+from .inverse_color import consolidate_palette_jnd, solve_inverse_psf_colors_2x
+from .line_skeleton import extract_cnn_line_skeleton_2x
+from .perceptual_merge import (
+    absorb_dark_glow_clouds_2x,
+    absorb_same_hue_shadow_terminator_rims_2x,
+    clean_micro_islands_and_specks_2x,
+    complete_stroke_and_rim_paths_2x,
+    flatten_low_span_soft_compartments_2x,
+    flatten_soft_inner_glow_bands_2x,
+    merge_parallel_optical_split_bands_2x,
+    mumford_shah_scielab_merge_2x,
+    prune_cnn_boundary_slivers_2x,
+    refine_rim_contacts_2x,
+    regularize_rim_bands_2x,
+    smooth_label_boundaries_2x,
+    stabilize_rim_chains_2x,
+    split_aa_slivers_energy_2x,
+    unify_same_stroke_colors_2x,
+)
 
 
 def _diffuse_level(
@@ -19,14 +52,11 @@ def _diffuse_level(
     sigma_c: float,
 ) -> np.ndarray:
     """Conductance-weighted anisotropic diffusion strictly blocked by Stage 1 V4 boundary walls."""
-    try:
-        from .subpixel_accel_cpp import diffuse_level_cpp
+    from .subpixel_accel_cpp import diffuse_level_cpp
 
-        res_c = diffuse_level_cpp(img, bnd, n_iters=n_iters, sigma_b=sigma_b, sigma_c=sigma_c)
-        if res_c is not None:
-            return res_c
-    except Exception:
-        pass
+    res_cpp = diffuse_level_cpp(img, bnd, n_iters=n_iters, sigma_b=sigma_b, sigma_c=sigma_c)
+    if res_cpp is not None:
+        return res_cpp
 
     inv_sb2 = 1.0 / (float(sigma_b) ** 2)
     inv_2sc2 = 1.0 / (2.0 * float(sigma_c) ** 2)
@@ -62,41 +92,65 @@ def _diffuse_gradient_interiors_2x(
     sigma_b: float = 0.14,
     sigma_c: float = 0.085,
 ) -> np.ndarray:
-    """Two-scale pyramid boundary-blocked anisotropic gradient diffusion.
-
-    Coarse 0.5x pass (`max`-pooled V4 walls so thin lines NEVER leak!) gives ~12 px effective
-    smoothing radius at 2x in ~0.03s -> erases JPEG 8x8 blocks & skin/satin mottling completely,
-    making solid-fill gradient iso-contours clean and continuous without blurring ANY V4 edge!
-    """
+    """Two-scale pyramid boundary-blocked anisotropic gradient diffusion strictly inside V4 interiors."""
     h2, w2 = sr_2x.shape[:2]
     h1, w1 = max(4, h2 // 2), max(4, w2 // 2)
     img1 = cv2.resize(sr_2x, (w1, h1), interpolation=cv2.INTER_AREA).astype(np.float32) * (1.0 / 255.0)
-    # Dilate boundary slightly before downsampling (max-pool) so NO thin 1-px edge leaks at 0.5x!
+
+    # Max-dilate V4 walls before downsampling so thin 1-px lines never leak at 0.5x
     k3 = np.ones((3, 3), dtype=np.uint8)
     bnd1 = cv2.resize(bnd_2x, (w1, h1), interpolation=cv2.INTER_AREA).astype(np.float32)
     bnd1_max = cv2.dilate(bnd1, k3)
 
     hh, wh = max(4, h1 // 2), max(4, w1 // 2)
     img_h = cv2.resize(img1, (wh, hh), interpolation=cv2.INTER_AREA)
-    bnd_h = cv2.resize(bnd1_max, (wh, hh), interpolation=cv2.INTER_AREA)
-    bnd_h = cv2.dilate(bnd_h, k3)
+    bnd_h = cv2.dilate(cv2.resize(bnd1_max, (wh, hh), interpolation=cv2.INTER_AREA), k3)
 
-    # Coarse pyramid diffusion (wipes out 6-14 px mottled skin/blush ripples!)
     diff_h = _diffuse_level(img_h, bnd_h, n_iters=n_iters_half, sigma_b=sigma_b, sigma_c=sigma_c)
     up_h = cv2.resize(diff_h, (w1, h1), interpolation=cv2.INTER_CUBIC)
-    # Blend coarse diffusion ONLY into strictly deep non-boundary interiors (`bnd1_max < 0.15`)
     w_deep = np.clip((0.15 - bnd1_max) / 0.10, 0.0, 1.0)[:, :, None]
     img1_seeded = w_deep * up_h + (1.0 - w_deep) * img1
 
-    # Fine 1x boundary-blocked refinement
     diff_1x = _diffuse_level(img1_seeded, bnd1, n_iters=n_iters_1x, sigma_b=sigma_b, sigma_c=sigma_c)
     diff_2x = cv2.resize(diff_1x, (w2, h2), interpolation=cv2.INTER_CUBIC)
     diff_u8 = np.clip(np.rint(diff_2x * 255.0), 0, 255).astype(np.uint8)
 
-    # Blend smoothly ONLY inside non-boundary interiors (`bnd_2x < 0.22`); keep raw crisp `sr_2x` on edges!
     w_smooth = np.clip((0.22 - bnd_2x) / 0.12, 0.0, 1.0)[:, :, None]
     out = w_smooth * diff_u8.astype(np.float32) + (1.0 - w_smooth) * sr_2x.astype(np.float32)
     return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+
+def _smooth_edge_normal_2x(
+    img_f: np.ndarray,
+    tx_2x: np.ndarray,
+    ty_2x: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute a 180-degree-invariant smoothed unit edge normal `(nx, ny)` and luminance gradient."""
+    tlen = np.hypot(tx_2x, ty_2x)
+    vt = tlen > 1e-4
+    ux = np.where(vt, tx_2x / np.maximum(tlen, 1e-6), 0.0).astype(np.float32)
+    uy = np.where(vt, ty_2x / np.maximum(tlen, 1e-6), 0.0).astype(np.float32)
+    # Double-angle tensor smoothing prevents 180-deg tangent flip cancellation and removes normal jitter
+    c2 = cv2.GaussianBlur((ux * ux - uy * uy) * tlen, (0, 0), 1.4)
+    s2 = cv2.GaussianBlur((2.0 * ux * uy) * tlen, (0, 0), 1.4)
+    ang = 0.5 * np.arctan2(s2, c2)
+    has_t = np.hypot(c2, s2) > 1e-3
+    nx = np.where(has_t, -np.sin(ang), 0.0).astype(np.float32)
+    ny = np.where(has_t, np.cos(ang), 0.0).astype(np.float32)
+
+    gray = 0.2126 * img_f[:, :, 0] + 0.7152 * img_f[:, :, 1] + 0.0722 * img_f[:, :, 2]
+    gray_s = cv2.GaussianBlur(gray, (0, 0), 0.8)
+    gx = cv2.Sobel(gray_s, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray_s, cv2.CV_32F, 0, 1, ksize=3)
+    glen = np.hypot(gx, gy)
+    use_g = (~has_t) & (glen > 1e-4)
+    nx = np.where(use_g, gx / np.maximum(glen, 1e-6), nx)
+    ny = np.where(use_g, gy / np.maximum(glen, 1e-6), ny)
+    return nx, ny, glen
+
+
+def _remap_bilinear(img: np.ndarray, map_x: np.ndarray, map_y: np.ndarray) -> np.ndarray:
+    return cv2.remap(img, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
 
 def unmix_aa_edges_2x(
@@ -106,141 +160,109 @@ def unmix_aa_edges_2x(
     ty_2x: np.ndarray,
     *,
     ink_center_2x: np.ndarray | None = None,
+    skel_2x: np.ndarray | None = None,
     iters: int = 2,
+    plateau_ratio: float = 0.06,
 ) -> np.ndarray:
-    """Non-shifting monotonic multi-scale colinear AA/blur unmixer along Stage 1 V4 normal.
+    """Plateau-guarded tangential-smoothed bilinear AA unmixer along Stage 1 V4 normal.
 
-    Phase A (wide Gaussian blur, steps 3.0 & 2.0 @ 2x):
-      ONLY snaps where the 5-point profile `p(-s) -> p(-1) -> p(0) -> p(+1) -> p(+s)` is
-      STRICTLY MONOTONIC & colinear (true wide blur ramp like sigma=1.8). Mathematically
-      NEVER touches crisp 0.5-1.5 px thin lines, parallel bars, or small circles!
-    Phase B (local 1-px AA ramp, step 1.5 @ 2x):
-      Snaps colinear anti-aliasing pixels cleanly toward the closer endpoint anchored to
-      the original source intensity (zero edge drift!).
+    1. Applies 1 gentle pass of color-gated 1D bilateral smoothing strictly ALONG the smooth V4 edge
+       tangent (`±1.0 px @ 2x = ±0.5 px @ 1x`, `sigma_c = 0.06`) to quiet along-contour JPEG wiggle
+       without softening across edges or tight corners.
+    2. Checks whether both outer endpoints (`±1.5` vs `±3.0`) lie on genuine flat color plateaus
+       (`||c(±3.0) - c(±1.5)||^2 <= plateau_ratio * ||c(+1.5) - c(-1.5)||^2`).
+       - True crisp 1-px AA edges pass -> cleanly unmixed via continuous bilinear sampling (`cv2.remap`).
+       - Soft multi-pixel Gaussian glows (e.g. neon star rims) and thin chromatic rims fail the
+         plateau check -> NEVER bitten/scalloped by hard 0/1 snapping and trace as silky smooth curves!
     """
     h2, w2 = sr_2x.shape[:2]
-    # Work in perceptual sRGB [0..1] where standard 2D rasterizers (Cairo/PIL/Skia/resvg)
-    # blend 50% geometric coverage right at 0.50 (linear light shifts 50% to sRGB 187 -> thickens dark lines!)
-    src_f = sr_2x.astype(np.float32) * (1.0 / 255.0)
-    img = src_f.copy()
+    src_raw = sr_2x.astype(np.float32) * (1.0 / 255.0)
+    nx, ny, glen = _smooth_edge_normal_2x(src_raw, tx_2x, ty_2x)
 
-    tlen = np.hypot(tx_2x, ty_2x)
-    valid_t = tlen > 1e-4
-    nx = np.where(valid_t, -ty_2x / np.maximum(tlen, 1e-6), 0.0).astype(np.float32)
-    ny = np.where(valid_t, tx_2x / np.maximum(tlen, 1e-6), 0.0).astype(np.float32)
+    from .subpixel_accel_cpp import unmix_aa_edges_cpp
 
-    gray = 0.2126 * img[:, :, 0] + 0.7152 * img[:, :, 1] + 0.0722 * img[:, :, 2]
-    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
-    glen = np.hypot(gx, gy)
-    use_g = (~valid_t) & (glen > 1e-4)
-    nx = np.where(use_g, gx / np.maximum(glen, 1e-6), nx)
-    ny = np.where(use_g, gy / np.maximum(glen, 1e-6), ny)
+    res_cpp = unmix_aa_edges_cpp(
+        sr_2x,
+        bnd_2x,
+        nx,
+        ny,
+        glen,
+        ink_center_2x=ink_center_2x,
+        skel_2x=skel_2x,
+        iters=iters,
+        plateau_ratio=plateau_ratio,
+    )
+    if res_cpp is not None:
+        return res_cpp
 
     yy, xx = np.mgrid[0:h2, 0:w2].astype(np.float32)
+
+    # 1. Gentle 1-pass color-gated tangential smoothing along V4 contour (`±0.5 px @ 1x`)
+    tx_u, ty_u = ny, -nx
+    t_zone = (bnd_2x >= 0.16) | (glen >= 0.04)
+    inv_2sc2 = 1.0 / (2.0 * (0.06 ** 2))
+    acc = src_raw.copy()
+    wsum = np.ones((h2, w2), dtype=np.float32)
+    for s_t in (-1.0, 1.0):
+        nb = _remap_bilinear(src_raw, xx + s_t * tx_u, yy + s_t * ty_u)
+        w_eff = 0.70 * np.exp(-np.sum((nb - src_raw) ** 2, axis=2) * inv_2sc2)
+        acc += nb * w_eff[:, :, None]
+        wsum += w_eff
+    src_f = np.where(t_zone[:, :, None], acc / wsum[:, :, None], src_raw)
+
+    img = src_f.copy()
+    gray = 0.2126 * src_f[:, :, 0] + 0.7152 * src_f[:, :, 1] + 0.0722 * src_f[:, :, 2]
     edge_zone = (bnd_2x >= 0.18) | (glen >= 0.05)
 
-    # Precompute +/- 1 px normal neighbors for strict monotonicity test
-    iy_p1 = np.clip(np.rint(yy + ny).astype(np.intp), 0, h2 - 1)
-    ix_p1 = np.clip(np.rint(xx + nx).astype(np.intp), 0, w2 - 1)
-    iy_n1 = np.clip(np.rint(yy - ny).astype(np.intp), 0, h2 - 1)
-    ix_n1 = np.clip(np.rint(xx - nx).astype(np.intp), 0, w2 - 1)
+    # 2. Compute outer plateau mask ONCE on `src_f` so iterative snapping cannot fabricate false plateaus
+    xp, yp = xx + 1.5 * nx, yy + 1.5 * ny
+    xn, yn = xx - 1.5 * nx, yy - 1.5 * ny
+    xp2, yp2 = xx + 3.0 * nx, yy + 3.0 * ny
+    xn2, yn2 = xx - 3.0 * nx, yy - 3.0 * ny
 
-    # Phase A: Strict monotonic wide-blur unmixing (3.0 -> 2.0 px @ 2x, 1 pass each)
-    for step_px in (3.0, 2.0):
-        iy_p = np.clip(np.rint(yy + step_px * ny).astype(np.intp), 0, h2 - 1)
-        ix_p = np.clip(np.rint(xx + step_px * nx).astype(np.intp), 0, w2 - 1)
-        iy_n = np.clip(np.rint(yy - step_px * ny).astype(np.intp), 0, h2 - 1)
-        ix_n = np.clip(np.rint(xx - step_px * nx).astype(np.intp), 0, w2 - 1)
+    sp_0, sn_0 = _remap_bilinear(src_f, xp, yp), _remap_bilinear(src_f, xn, yn)
+    sp2_0, sn2_0 = _remap_bilinear(src_f, xp2, yp2), _remap_bilinear(src_f, xn2, yn2)
+    v0 = sp_0 - sn_0
+    v2_0 = np.sum(v0 * v0, axis=2)
+    plat_p = np.sum((sp2_0 - sp_0) ** 2, axis=2) <= float(plateau_ratio) * v2_0
+    plat_n = np.sum((sn2_0 - sn_0) ** 2, axis=2) <= float(plateau_ratio) * v2_0
+    is_crisp_aa_zone = edge_zone & (v2_0 >= 0.005) & plat_p & plat_n
 
-        c_p = img[iy_p, ix_p]
-        c_n = img[iy_n, ix_n]
-        c_p1 = img[iy_p1, ix_p1]
-        c_n1 = img[iy_n1, ix_n1]
-
-        v = c_p - c_n
-        v2 = np.sum(v * v, axis=2)
-        has_span = edge_zone & (v2 >= 0.008)
-        if not np.any(has_span):
-            continue
-        inv_v2 = 1.0 / np.maximum(v2, 1e-6)
-        a0 = np.sum((img - c_n) * v, axis=2) * inv_v2
-        ap1 = np.sum((c_p1 - c_n) * v, axis=2) * inv_v2
-        an1 = np.sum((c_n1 - c_n) * v, axis=2) * inv_v2
-
-        proj = c_n + np.clip(a0, 0.0, 1.0)[:, :, None] * v
-        perp2 = np.sum((img - proj) ** 2, axis=2)
-
-        # Strict monotonicity across 5 points + wide-ramp test (not already crisp within +-1 px!)
-        is_wide_blur = (
-            has_span
-            & (an1 > 0.03)
-            & (a0 > an1 + 0.03)
-            & (ap1 > a0 + 0.03)
-            & (ap1 < 0.97)
-            & ((ap1 - an1) < 0.82)
-            & (perp2 <= 0.06 * v2)
-        )
-        if np.any(is_wide_blur):
-            snap_p = is_wide_blur & (a0 >= 0.50)
-            snap_n = is_wide_blur & (a0 < 0.50)
-            img = np.where(snap_p[:, :, None], c_p, np.where(snap_n[:, :, None], c_n, img))
-
-    # Phase B: Local 1-px AA unmixing (`step = 1.5 @ 2x`, anchored to `src_lin` for zero drift)
-    step_local = 1.5
-    iy_p = np.clip(np.rint(yy + step_local * ny).astype(np.intp), 0, h2 - 1)
-    ix_p = np.clip(np.rint(xx + step_local * nx).astype(np.intp), 0, w2 - 1)
-    iy_n = np.clip(np.rint(yy - step_local * ny).astype(np.intp), 0, h2 - 1)
-    ix_n = np.clip(np.rint(xx - step_local * nx).astype(np.intp), 0, w2 - 1)
-
+    # 3. Continuous bilinear 1-px AA unmixing strictly on verified flat-plateau edges
     for _ in range(max(1, int(iters))):
-        c_p = img[iy_p, ix_p]
-        c_n = img[iy_n, ix_n]
+        c_p, c_n = _remap_bilinear(img, xp, yp), _remap_bilinear(img, xn, yn)
         v = c_p - c_n
         v2 = np.sum(v * v, axis=2)
-        has_span = edge_zone & (v2 >= 0.005)
+        has_span = is_crisp_aa_zone & (v2 >= 0.005)
         if not np.any(has_span):
             break
         inv_v2 = 1.0 / np.maximum(v2, 1e-6)
         alpha = np.sum((img - c_n) * v, axis=2) * inv_v2
         proj = c_n + np.clip(alpha, 0.0, 1.0)[:, :, None] * v
         perp2 = np.sum((img - proj) ** 2, axis=2)
-        is_aa = has_span & (alpha > 0.05) & (alpha < 0.95) & (perp2 <= 0.06 * v2)
+        is_aa = has_span & (alpha > 0.05) & (alpha < 0.95) & (perp2 <= 0.012 * v2) & (perp2 <= 0.0036)
         if not np.any(is_aa):
             break
-        # Anchor decision to original source sRGB so edge midpoint never drifts!
         alpha_src = np.sum((src_f - c_n) * v, axis=2) * inv_v2
         snap_p = is_aa & (alpha_src >= 0.50)
         snap_n = is_aa & (alpha_src < 0.50)
         img = np.where(snap_p[:, :, None], c_p, np.where(snap_n[:, :, None], c_n, img))
 
-    # Restore strictly darker thin colored lineart ridges (e.g. 1-1.5 px pastel hair outlines)
-    # that AA unmixing accidentally brightened/erased, without touching monotonic wide blur ramps!
-    if ink_center_2x is not None:
-        iy_p2 = np.clip(np.rint(yy + 2.0 * ny).astype(np.intp), 0, h2 - 1)
-        ix_p2 = np.clip(np.rint(xx + 2.0 * nx).astype(np.intp), 0, w2 - 1)
-        iy_n2 = np.clip(np.rint(yy - 2.0 * ny).astype(np.intp), 0, h2 - 1)
-        ix_n2 = np.clip(np.rint(xx - 2.0 * nx).astype(np.intp), 0, w2 - 1)
+    # First-class CNN skeleton & dark ridge protection: never let AA unmixing erase a detected line spine
+    if skel_2x is not None and np.any(skel_2x):
+        img = np.where(skel_2x[:, :, None], src_f, img)
+    elif ink_center_2x is not None:
         g_clean = 0.2126 * img[:, :, 0] + 0.7152 * img[:, :, 1] + 0.0722 * img[:, :, 2]
-        g_nb_mean = 0.5 * (gray[iy_p2, ix_p2] + gray[iy_n2, ix_n2])
+        g_nb_mean = 0.5 * (_remap_bilinear(gray, xp2, yp2) + _remap_bilinear(gray, xn2, yn2))
         is_erased_ridge = (
-            (ink_center_2x >= 0.38)
-            & (g_clean > gray + (7.0 / 255.0))
-            & (gray < g_nb_mean - (4.5 / 255.0))
+            (ink_center_2x >= 0.35)
+            & (g_clean > gray + (6.0 / 255.0))
+            & (gray < g_nb_mean - (4.0 / 255.0))
         )
         if np.any(is_erased_ridge):
             img = np.where(is_erased_ridge[:, :, None], src_f, img)
 
     return np.clip(np.rint(img * 255.0), 0, 255).astype(np.uint8)
-
-
-def _weighted_oklab_coords(labs: np.ndarray, cw: float = 2.4) -> np.ndarray:
-    """Weighted CIE-toe OKLab coordinates (NO singular sqrt(L) blowup near pure black!)."""
-    out = np.empty_like(labs, dtype=np.float64)
-    out[:, 0] = np.clip(labs[:, 0].astype(np.float64), 0.0, 1.0)
-    out[:, 1] = labs[:, 1].astype(np.float64) * float(cw)
-    out[:, 2] = labs[:, 2].astype(np.float64) * float(cw)
-    return out
 
 
 def _weighted_oklab_image_f32(lab_img: np.ndarray, cw: float = 2.4) -> np.ndarray:
@@ -251,587 +273,36 @@ def _weighted_oklab_image_f32(lab_img: np.ndarray, cw: float = 2.4) -> np.ndarra
     return out
 
 
-def quantize_palette_weak_area_oklab(
-    sr_u8_2x: np.ndarray,
-    target_colors: int = 96,
-    *,
-    cw: float = 2.4,
-    area_alpha: float = 0.32,
-    pin_pure_black: bool = True,
-    min_pal_dist: float = 0.015,
-    min_dark_dist: float = 0.042,
+def _dedup_faces_to_palette(
+    face_id: np.ndarray,
+    n_f: int,
+    sr_clean: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Uniform weak-area-weighted CIE-toe OKLab palette with dual separation floors:
-      - Strong dark floor (`min_dark_dist = 0.042` near `#000000`) -> all black outlines stay ONE continuous `#000000`
-      - Fine midtone/highlight floor (`min_pal_dist = 0.015`) -> smooth skin/blush/satin gradients get rich, silky steps!
-    """
-    h2, w2 = sr_u8_2x.shape[:2]
-    plab_2x = srgb_to_toe_oklab(sr_u8_2x)
-    flat_p = plab_2x.reshape(-1, 3)
-    flat_rgb = sr_u8_2x.reshape(-1, 3).astype(np.float64)
+    """Compute exact per-face rounded mean RGB, deduplicate identical colors, and relabel 4-connected regions."""
+    fl = face_id.ravel()
+    rf = sr_clean.reshape(-1, 3).astype(np.float64)
+    ar = np.bincount(fl, minlength=n_f)
+    face_rgbs = np.zeros((n_f, 3), dtype=np.uint8)
+    for c in range(3):
+        face_rgbs[:, c] = np.clip(
+            np.rint(np.bincount(fl, weights=rf[:, c], minlength=n_f) / np.maximum(ar, 1)), 0, 255
+        ).astype(np.uint8)
 
-    q_l = np.clip(np.rint(flat_p[:, 0] * 96.0).astype(np.int32), 0, 96)
-    q_a = np.clip(np.rint((flat_p[:, 1] + 0.45) * 120.0).astype(np.int32), 0, 108)
-    q_b = np.clip(np.rint((flat_p[:, 2] + 0.45) * 120.0).astype(np.int32), 0, 108)
-    keys = (q_l.astype(np.int64) << 16) | (q_a.astype(np.int64) << 8) | q_b.astype(np.int64)
-
-    uniq_k, inv_bin, bin_cnt = np.unique(keys, return_inverse=True, return_counts=True)
-    n_bins = len(uniq_k)
-    bin_w = bin_cnt.astype(np.float64)
-    bin_plabs = np.zeros((n_bins, 3), dtype=np.float64)
-    bin_rgbs = np.zeros((n_bins, 3), dtype=np.float64)
-    for ch in range(3):
-        bin_plabs[:, ch] = np.bincount(inv_bin, weights=flat_p[:, ch].astype(np.float64), minlength=n_bins) / np.maximum(bin_w, 1.0)
-        bin_rgbs[:, ch] = np.bincount(inv_bin, weights=flat_rgb[:, ch], minlength=n_bins) / np.maximum(bin_w, 1.0)
-
-    cap = max(8, min(256, int(target_colors)))
-    pts_w = _weighted_oklab_coords(bin_plabs, cw=cw)
-    w_weak = np.power(np.maximum(bin_w, 1.0), float(area_alpha))
-    # Per-bin separation floor: stricter near pure black (`L < 0.11`), fine for midtones/gradients!
-    is_near_blk_bin = bin_plabs[:, 0] < 0.11
-    bin_floor2 = np.where(is_near_blk_bin, float(min_dark_dist) ** 2, float(min_pal_dist) ** 2)
-
-    selected: list[np.ndarray] = []
-    selected_w: list[np.ndarray] = []
-    pinned_count = 0
-
-    if pin_pure_black and float(np.min(bin_plabs[:, 0])) < 0.08:
-        blk = np.array([0.0, 0.0, 0.0], dtype=np.float64)
-        selected.append(blk)
-        selected_w.append(_weighted_oklab_coords(blk[None, :], cw=cw)[0])
-        pinned_count = 1
-        min_d2 = np.sum((pts_w - selected_w[0][None, :]) ** 2, axis=1)
-    else:
-        first_i = int(np.argmax(bin_w))
-        selected.append(bin_plabs[first_i].copy())
-        selected_w.append(pts_w[first_i].copy())
-        min_d2 = np.sum((pts_w - selected_w[0][None, :]) ** 2, axis=1)
-
-    used = np.zeros(n_bins, dtype=bool)
-    while len(selected) < cap:
-        elig = (~used) & (min_d2 >= bin_floor2)
-        if not np.any(elig):
-            break
-        score = np.where(elig, np.sqrt(np.maximum(min_d2, 0.0)) * w_weak, -1.0)
-        best_i = int(np.argmax(score))
-        if score[best_i] <= 1e-7:
-            break
-        used[best_i] = True
-        selected.append(bin_plabs[best_i].copy())
-        sw = pts_w[best_i].copy()
-        selected_w.append(sw)
-        new_d2 = np.sum((pts_w - sw[None, :]) ** 2, axis=1)
-        min_d2 = np.minimum(min_d2, new_d2)
-
-    pal_arr = np.asarray(selected, dtype=np.float64)
-    n_pal = len(pal_arr)
-
-    def _assign_bins(p_arr: np.ndarray) -> np.ndarray:
-        pw = _weighted_oklab_coords(p_arr, cw=cw)
-        out_inv = np.empty(n_bins, dtype=np.int32)
-        chunk = 512
-        for s0 in range(0, n_bins, chunk):
-            s1 = min(n_bins, s0 + chunk)
-            diff = pts_w[s0:s1, None, :] - pw[None, :, :]
-            out_inv[s0:s1] = np.argmin(np.sum(diff * diff, axis=2), axis=1).astype(np.int32)
-        return out_inv
-
-    bin_to_pal = _assign_bins(pal_arr)
-    for _ in range(3):
-        for k in range(pinned_count, n_pal):
-            mk = bin_to_pal == k
-            if np.any(mk):
-                wk = bin_w[mk]
-                pal_arr[k] = np.sum(bin_plabs[mk] * wk[:, None], axis=0) / float(np.sum(wk))
-        bin_to_pal = _assign_bins(pal_arr)
-
-    pal_area = np.bincount(bin_to_pal, weights=bin_w, minlength=n_pal)
-    alive = pal_area > 0
-    merge_thr2 = (0.85 * float(min_pal_dist)) ** 2
-    dark_thr2 = float(min_dark_dist) ** 2
-    pw_all = _weighted_oklab_coords(pal_arr, cw=cw)
-    order_k = list(range(pinned_count)) + sorted(range(pinned_count, n_pal), key=lambda k: -pal_area[k])
-    kept: list[int] = []
-    for k in order_k:
-        if not alive[k]:
-            continue
-        too_close = False
-        for kk in kept:
-            d2 = float(np.sum((pw_all[k] - pw_all[kk]) ** 2))
-            thr_here = dark_thr2 if (kk < pinned_count and pal_arr[k, 0] < 0.11) else merge_thr2
-            if d2 < thr_here:
-                too_close = True
-                break
-        if not too_close:
-            kept.append(k)
-
-    pal_kept = pal_arr[kept]
-    bin_to_final = _assign_bins(pal_kept)
-
-    # Recompute exact mean RGB per kept palette cluster (keeping Pure Black exact `#000000`!)
-    n_final = len(pal_kept)
-    final_rgbs = np.zeros((n_final, 3), dtype=np.uint8)
-    final_plabs = np.zeros((n_final, 3), dtype=np.float32)
-    used_mask = np.zeros(n_final, dtype=bool)
-    for k in range(n_final):
-        mk = bin_to_final == k
-        if not np.any(mk):
-            continue
-        used_mask[k] = True
-        if k < pinned_count:
-            final_rgbs[k] = np.array([0, 0, 0], dtype=np.uint8)
-            final_plabs[k] = np.array([0.0, 0.0, 0.0], dtype=np.float32)
-        else:
-            wk = bin_w[mk]
-            mrgb = np.sum(bin_rgbs[mk] * wk[:, None], axis=0) / float(np.sum(wk))
-            final_rgbs[k] = np.clip(np.rint(mrgb), 0, 255).astype(np.uint8)
-            final_plabs[k] = srgb_to_toe_oklab(final_rgbs[k])
-
-    keep_idx = np.flatnonzero(used_mask)
-    remap = np.full(n_final, -1, dtype=np.int32)
-    remap[keep_idx] = np.arange(len(keep_idx), dtype=np.int32)
-    bin_to_compact = remap[bin_to_final].astype(np.int32)
-    pal_grid = bin_to_compact[inv_bin].reshape(h2, w2)
-    return pal_grid, final_plabs[keep_idx], final_rgbs[keep_idx], plab_2x
-
-
-def _collapse_colinear_aa_sandwiches_2x(
-    pal_grid: np.ndarray,
-    pal_lin: np.ndarray,
-    sr_lin_2x: np.ndarray,
-    *,
-    ink_center_2x: np.ndarray | None = None,
-    n_passes: int = 2,
-) -> np.ndarray:
-    """Strictly 1-px (horizontal, vertical, diagonal) colinear AA sandwich eliminator.
-
-    Never uses span >= 2 so 1.0-px thin faint lines & parallel bars are 100% preserved.
-    """
-    grid = pal_grid.copy()
-    h2, w2 = grid.shape
-
-    def _pass_axis(g: np.ndarray, dy: int, dx: int) -> np.ndarray:
-        out = g.copy()
-        y0 = abs(dy)
-        y1 = h2 - y0
-        x0 = abs(dx)
-        x1 = w2 - x0
-        if y1 <= y0 or x1 <= x0:
-            return out
-        c_id = g[y0:y1, x0:x1]
-        a_id = g[y0 - dy : y1 - dy, x0 - dx : x1 - dx]
-        b_id = g[y0 + dy : y1 + dy, x0 + dx : x1 + dx]
-        cand = (a_id != b_id) & (c_id != a_id) & (c_id != b_id)
-        if not np.any(cand):
-            return out
-        cy, cx = np.nonzero(cand)
-        ca = pal_lin[a_id[cy, cx]]
-        cb = pal_lin[b_id[cy, cx]]
-        cc = pal_lin[c_id[cy, cx]]
-        v = cb - ca
-        v2 = np.sum(v * v, axis=1)
-        u = cc - ca
-        alpha = np.sum(u * v, axis=1) / np.maximum(v2, 1e-6)
-        proj = ca + np.clip(alpha, 0.0, 1.0)[:, None] * v
-        perp2 = np.sum((cc - proj) ** 2, axis=1)
-        is_aa = (v2 >= 0.010) & (alpha > 0.10) & (alpha < 0.90) & (perp2 <= 0.07 * v2)
-        if ink_center_2x is not None:
-            ic_c = ink_center_2x[y0:y1, x0:x1][cy, cx]
-            ic_a = ink_center_2x[y0 - dy : y1 - dy, x0 - dx : x1 - dx][cy, cx]
-            ic_b = ink_center_2x[y0 + dy : y1 + dy, x0 + dx : x1 + dx][cy, cx]
-            is_aa &= ~((ic_c >= 0.30) & (ic_c >= np.maximum(ic_a, ic_b) - 0.02))
-        if not np.any(is_aa):
-            return out
-        cy_a = cy[is_aa]
-        cx_a = cx[is_aa]
-        src_p = sr_lin_2x[y0 + cy_a, x0 + cx_a]
-        da2 = np.sum((src_p - ca[is_aa]) ** 2, axis=1)
-        db2 = np.sum((src_p - cb[is_aa]) ** 2, axis=1)
-        pick = np.where(da2 <= db2, a_id[cy_a, cx_a], b_id[cy_a, cx_a])
-        out[y0 + cy_a, x0 + cx_a] = pick
-        return out
-
-    for _ in range(n_passes):
-        grid = _pass_axis(grid, 0, 1)
-        grid = _pass_axis(grid, 1, 0)
-        grid = _pass_axis(grid, 1, 1)
-        grid = _pass_axis(grid, 1, -1)
-    return grid
-
-
-def _potts_mrf_refine_2x(
-    pal_grid: np.ndarray,
-    lab_2x: np.ndarray,
-    pal_labs: np.ndarray,
-    bnd_2x: np.ndarray,
-    *,
-    cw: float = 2.6,
-    lam_flat: float = 0.0055,
-    lam_edge: float = 0.0007,
-    n_iters: int = 4,
-) -> np.ndarray:
-    """Fast vectorized red-black checkerboard Potts MRF spatial label smoother.
-
-    Uses Stage 1 V4 `bnd_2x` to modulate smoothness:
-      - Smooth interior/gradient regions (`bnd_2x < 0.22`) get `lam_flat` -> wipes out
-        gradient dithering & salt-and-pepper noise cleanly.
-      - Crisp neural boundaries (`bnd_2x >= 0.45`) get tiny `lam_edge` -> removes 1-px
-        low-contrast zipper teeth while mathematically preserving 0.5-1.5 px thin lines,
-        tiny pupils, and bright highlights.
-    """
-    h2, w2 = pal_grid.shape
-    if h2 < 3 or w2 < 3:
-        return pal_grid
-    lab_w = _weighted_oklab_image_f32(lab_2x, cw=cw)
-    pal_w = _weighted_oklab_coords(pal_labs, cw=cw).astype(np.float32)
-
-    try:
-        from .subpixel_accel_cpp import potts_mrf_refine_2x_cpp
-
-        res_c = potts_mrf_refine_2x_cpp(
-            pal_grid, lab_w, pal_w, bnd_2x, lam_flat=lam_flat, lam_edge=lam_edge, n_iters=n_iters,
-        )
-        if res_c is not None:
-            return res_c
-    except Exception:
-        pass
-
-    grid = pal_grid.copy()
-
-    # Smooth boundary-modulated Potts weight per pixel (interior slice [1:-1, 1:-1])
-    t_b = np.clip((bnd_2x[1:-1, 1:-1] - 0.22) / 0.23, 0.0, 1.0)
-    lam = (lam_flat * (1.0 - t_b) + lam_edge * t_b).astype(np.float32)
-
-    yy, xx = np.ogrid[1 : h2 - 1, 1 : w2 - 1]
-    parity_masks = (((yy + xx) & 1) == 0, ((yy + xx) & 1) == 1)
-    lw_mid = lab_w[1:-1, 1:-1]
-
-    for _ in range(n_iters):
-        for pmask in parity_masks:
-            c0 = grid[1:-1, 1:-1]
-            u = grid[:-2, 1:-1]
-            d = grid[2:, 1:-1]
-            lf = grid[1:-1, :-2]
-            rt = grid[1:-1, 2:]
-
-            # Only evaluate pixels that actually border at least one different label!
-            active = pmask & ((c0 != u) | (c0 != d) | (c0 != lf) | (c0 != rt))
-            if not np.any(active):
-                continue
-            ay, ax = np.nonzero(active)
-            pix_w = lw_mid[ay, ax]          # (M, 3)
-            lam_a = lam[ay, ax]             # (M,)
-            n_u = u[ay, ax]
-            n_d = d[ay, ax]
-            n_l = lf[ay, ax]
-            n_r = rt[ay, ax]
-            cands = (c0[ay, ax], n_u, n_d, n_l, n_r)
-
-            best_lbl = cands[0].copy()
-            # Initial energy for current label
-            diff0 = pix_w - pal_w[cands[0]]
-            dis0 = (
-                (n_u != cands[0]).astype(np.float32)
-                + (n_d != cands[0]).astype(np.float32)
-                + (n_l != cands[0]).astype(np.float32)
-                + (n_r != cands[0]).astype(np.float32)
-            )
-            best_e = np.sum(diff0 * diff0, axis=1) + lam_a * dis0
-
-            for cand in cands[1:]:
-                diff = pix_w - pal_w[cand]
-                dis = (
-                    (n_u != cand).astype(np.float32)
-                    + (n_d != cand).astype(np.float32)
-                    + (n_l != cand).astype(np.float32)
-                    + (n_r != cand).astype(np.float32)
-                )
-                e = np.sum(diff * diff, axis=1) + lam_a * dis
-                better = e < best_e
-                if np.any(better):
-                    best_e = np.where(better, e, best_e)
-                    best_lbl = np.where(better, cand, best_lbl)
-
-            grid[ay + 1, ax + 1] = best_lbl
-    return grid
-
-
-def _rag_extract_edges(cc: np.ndarray, n_reg: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """100% vectorized Region-Adjacency Graph (RAG) edge list & per-region perimeter."""
-    dh = cc[:-1, :] != cc[1:, :]
-    ra_h, rb_h = cc[:-1, :][dh], cc[1:, :][dh]
-    dv = cc[:, :-1] != cc[:, 1:]
-    ra_v, rb_v = cc[:, :-1][dv], cc[:, 1:][dv]
-    ra = np.concatenate([ra_h, ra_v]).astype(np.int64)
-    rb = np.concatenate([rb_h, rb_v]).astype(np.int64)
-    if len(ra) == 0:
-        return (
-            np.empty(0, dtype=np.int32),
-            np.empty(0, dtype=np.int32),
-            np.empty(0, dtype=np.int32),
-            np.zeros(n_reg, dtype=np.int32),
-        )
-    lo = np.minimum(ra, rb)
-    hi = np.maximum(ra, rb)
-    keys = (lo << 32) | hi
-    uk, w_cnt = np.unique(keys, return_counts=True)
-    ea = (uk >> 32).astype(np.int32)
-    eb = (uk & 0xFFFFFFFF).astype(np.int32)
-    ew = w_cnt.astype(np.int32)
-    perim = np.bincount(ea, weights=ew, minlength=n_reg).astype(np.int32)
-    perim += np.bincount(eb, weights=ew, minlength=n_reg).astype(np.int32)
-    return ea, eb, ew, perim
-
-
-def _split_thin_colinear_slivers_rag(
-    grid: np.ndarray,
-    pal_lin: np.ndarray,
-    sr_lin_2x: np.ndarray,
-    *,
-    ink_center_2x: np.ndarray | None = None,
-    max_area: int = 320,
-    max_thickness_ratio: float = 1.25,
-) -> tuple[np.ndarray, bool]:
-    """Vectorized RAG detection & linear-RGB splitting of thin colinear AA transition ribbons.
-
-    Replaces slow per-component `cv2.dilate` / `distance_transform_edt` loops:
-    `area / perim <= 1.25` identifies thin 1-2.5 px ribbons in O(1), and the RAG immediately
-    supplies each region's top-2 bordering neighbors `(A, B)`.
-    """
-    cc = sk_label(grid + 1, connectivity=1) - 1
-    n_reg = int(cc.max()) + 1
-    if n_reg < 3:
-        return grid, False
-
-    areas = np.bincount(cc.ravel(), minlength=n_reg)
-    reg_pal = np.zeros(n_reg, dtype=np.int32)
-    reg_pal[cc.ravel()] = grid.ravel()
-
-    ea, eb, ew, perim = _rag_extract_edges(cc, n_reg)
-    if len(ea) == 0:
-        return grid, False
-
-    # Build top-2 neighbors (by shared perimeter) per region using vectorized directed edge sort
-    src = np.concatenate([ea, eb])
-    dst = np.concatenate([eb, ea])
-    wgt = np.concatenate([ew, ew])
-    # Lexicographical sort by (src asc, wgt desc)
-    order = np.lexsort((-wgt, src))
-    src_s = src[order]
-    dst_s = dst[order]
-    wgt_s = wgt[order]
-
-    # Locate start index & neighbor count for each region
-    deg = np.bincount(src_s, minlength=n_reg)
-    starts = np.zeros(n_reg, dtype=np.int64)
-    starts[1:] = np.cumsum(deg[:-1])
-
-    cand_mask = (areas < max_area) & (deg >= 2) & (areas <= max_thickness_ratio * np.maximum(perim, 1))
-    cand_r = np.flatnonzero(cand_mask)
-    if len(cand_r) == 0:
-        return grid, False
-
-    s0 = starts[cand_r]
-    nb1 = dst_s[s0]
-    w1 = wgt_s[s0]
-    nb2 = dst_s[s0 + 1]
-    w2 = wgt_s[s0 + 1]
-
-    # Top-2 neighbors must cover >= 68% of sliver perimeter and both be strictly larger than sliver
-    ok_topo = (
-        ((w1 + w2) >= 0.68 * np.maximum(perim[cand_r], 1))
-        & (areas[nb1] > areas[cand_r])
-        & (areas[nb2] > areas[cand_r])
+    rgb_keys = (
+        (face_rgbs[:, 0].astype(np.int32) << 16)
+        | (face_rgbs[:, 1].astype(np.int32) << 8)
+        | face_rgbs[:, 2].astype(np.int32)
     )
-    if ink_center_2x is not None:
-        mean_ic = np.bincount(cc.ravel(), weights=ink_center_2x.ravel(), minlength=n_reg) / np.maximum(areas, 1)
-        is_line_spine = (mean_ic[cand_r] >= 0.36) & (mean_ic[cand_r] > np.maximum(mean_ic[nb1], mean_ic[nb2]) + 0.08)
-        ok_topo &= ~is_line_spine
-    if not np.any(ok_topo):
-        return grid, False
+    uniq_k, inv_k = np.unique(rgb_keys, return_inverse=True)
+    pal_rgbs = np.stack([(uniq_k >> 16) & 255, (uniq_k >> 8) & 255, uniq_k & 255], axis=1).astype(np.uint8)
+    pal_labs = srgb_to_toe_oklab(pal_rgbs)
 
-    cand_r = cand_r[ok_topo]
-    nb1 = nb1[ok_topo]
-    nb2 = nb2[ok_topo]
-
-    pid_c = reg_pal[cand_r]
-    pid_a = reg_pal[nb1]
-    pid_b = reg_pal[nb2]
-    diff_ab = (pid_a != pid_b) & (pid_a != pid_c) & (pid_b != pid_c)
-    if not np.any(diff_ab):
-        return grid, False
-
-    cand_r = cand_r[diff_ab]
-    pid_c = pid_c[diff_ab]
-    pid_a = pid_a[diff_ab]
-    pid_b = pid_b[diff_ab]
-
-    va = pal_lin[pid_a]
-    vb = pal_lin[pid_b]
-    vc = pal_lin[pid_c]
-    v = vb - va
-    v2 = np.sum(v * v, axis=1)
-    alpha = np.sum((vc - va) * v, axis=1) / np.maximum(v2, 1e-6)
-    proj = va + np.clip(alpha, 0.0, 1.0)[:, None] * v
-    perp2 = np.sum((vc - proj) ** 2, axis=1)
-    is_colin = (v2 >= 0.010) & (alpha > 0.12) & (alpha < 0.88) & (perp2 <= 0.09 * v2)
-    if not np.any(is_colin):
-        return grid, False
-
-    sliver_r = cand_r[is_colin]
-    sliver_pa = pid_a[is_colin]
-    sliver_pb = pid_b[is_colin]
-
-    # Vectorized split of ALL sliver pixels at once using original source linear RGB!
-    lut_a = np.full(n_reg, -1, dtype=np.int32)
-    lut_b = np.full(n_reg, -1, dtype=np.int32)
-    lut_a[sliver_r] = sliver_pa
-    lut_b[sliver_r] = sliver_pb
-
-    pa_map = lut_a[cc]
-    mask_px = pa_map >= 0
-    if not np.any(mask_px):
-        return grid, False
-
-    out = grid.copy()
-    py, px = np.nonzero(mask_px)
-    pa_px = pa_map[py, px]
-    pb_px = lut_b[cc[py, px]]
-    src_px = sr_lin_2x[py, px]
-    da2 = np.sum((src_px - pal_lin[pa_px]) ** 2, axis=1)
-    db2 = np.sum((src_px - pal_lin[pb_px]) ** 2, axis=1)
-    out[py, px] = np.where(da2 <= db2, pa_px, pb_px)
-    return out, True
-
-
-def _rate_distortion_rag_merge_2x(
-    grid: np.ndarray,
-    pal_labs: np.ndarray,
-    bnd_2x: np.ndarray,
-    *,
-    ink_center_2x: np.ndarray | None = None,
-    rd_scale: float = 1.0,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Principled Rate-Distortion Region-Adjacency Graph (RAG) merging.
-
-    Merges a small region `r` into its COLOR-CLOSEST touching larger neighbor `nb`
-    when total perceptual distortion `area_r * dE^2` is below the neural-guided budget:
-      - Flat/gradient interior (`mean_bnd < 0.30`): `rd_budget = 3.2 * rd_scale`
-      - Crisp boundary zone (`mean_bnd >= 0.30`): `rd_budget = 1.15 * rd_scale`
-      - Plus microscopic sub-pixel dust (`area <= 2 @ 2x`, i.e. <= 0.5 px^2 @ 1x)
-
-    Mathematically protects:
-      - r=0.8 px black dot on white (`area=8 @ 2x, dE=1.0 -> cost=8.0 >> 1.15`)
-      - r=0.5 px black dot on white (`area=3.1 @ 2x, dE=1.0 -> cost=3.1 >> 1.15`)
-      - tiny eye highlights (`area=10-20 @ 2x, dE=0.7 -> cost=5-10 >> 1.15`)
-      - 0.5 px faint hairline (`area=120 @ 2x, dE=0.25 -> cost=7.5 >> 1.15`)
-    While cleanly collapsing 90%+ of low-contrast gradient dither & diagonal AA crumbs!
-    """
-    cur_grid = grid.copy()
-    for _ in range(4):
-        cc = sk_label(cur_grid + 1, connectivity=1) - 1
-        n_reg = int(cc.max()) + 1
-        if n_reg < 2:
-            break
-
-        areas = np.bincount(cc.ravel(), minlength=n_reg)
-        reg_pal = np.zeros(n_reg, dtype=np.int32)
-        reg_pal[cc.ravel()] = cur_grid.ravel()
-        mean_bnd = np.bincount(cc.ravel(), weights=bnd_2x.ravel(), minlength=n_reg) / np.maximum(areas, 1)
-        mean_ic = (
-            (np.bincount(cc.ravel(), weights=ink_center_2x.ravel(), minlength=n_reg) / np.maximum(areas, 1))
-            if ink_center_2x is not None
-            else None
-        )
-
-        ea, eb, ew, _ = _rag_extract_edges(cc, n_reg)
-        if len(ea) == 0:
-            break
-
-        # Compute exact OKLab perceptual distance `dE` for every adjacent edge
-        la = pal_labs[reg_pal[ea]]
-        lb = pal_labs[reg_pal[eb]]
-        dl = la[:, 0] - lb[:, 0]
-        da = la[:, 1] - lb[:, 1]
-        db = la[:, 2] - lb[:, 2]
-        de2 = (dl * dl + 4.0 * (da * da + db * db)).astype(np.float32)
-
-        # Build directed edges from smaller region -> larger (or equal) neighbor, sorted by `de2` asc!
-        src = np.concatenate([ea, eb])
-        dst = np.concatenate([eb, ea])
-        d2_dir = np.concatenate([de2, de2])
-        w_dir = np.concatenate([ew, ew])
-
-        # Only consider merging into a neighbor at least as large (tie-break by higher ID to prevent 2-cycles)
-        valid_dir = (areas[dst] > areas[src]) | ((areas[dst] == areas[src]) & (dst > src))
-        src = src[valid_dir]
-        dst = dst[valid_dir]
-        d2_dir = d2_dir[valid_dir]
-        w_dir = w_dir[valid_dir]
-        if len(src) == 0:
-            break
-
-        # For each `src`, find its single best (lowest `d2_dir`, tie-break highest `w_dir`) neighbor!
-        order = np.lexsort((-w_dir, d2_dir, src))
-        src_s = src[order]
-        dst_s = dst[order]
-        d2_s = d2_dir[order]
-        first = np.empty(len(src_s), dtype=bool)
-        first[0] = True
-        first[1:] = src_s[1:] != src_s[:-1]
-
-        r_ids = src_s[first]
-        nb_ids = dst_s[first]
-        best_d2 = d2_s[first]
-        a_r = areas[r_ids]
-        b_r = mean_bnd[r_ids]
-
-        rd_cost = a_r.astype(np.float32) * best_d2
-        # Smooth adaptive RD budget based on neural boundary confidence
-        t_b = np.clip((b_r - 0.18) / 0.22, 0.0, 1.0)
-        budget = ((4.5 * (1.0 - t_b) + 1.15 * t_b) * float(rd_scale)).astype(np.float32)
-
-        if mean_ic is not None:
-            l_r = pal_labs[reg_pal[r_ids], 0]
-            l_nb = pal_labs[reg_pal[nb_ids], 0]
-            is_dark_line = (
-                (mean_ic[r_ids] >= 0.36)
-                & (mean_ic[r_ids] > mean_ic[nb_ids] + 0.10)
-                & (l_r < l_nb - 0.020)
-                & (a_r >= 10)
-            )
-            budget = np.where(is_dark_line, np.float32(0.20 * float(rd_scale)), budget)
-
-        # Merge if within RD budget OR microscopic sub-pixel dust (`area <= 2 @ 2x`, i.e. <= 0.5 px^2 @ 1x)
-        max_a_merge = np.where(b_r < 0.18, 650, 400)
-        do_merge = (
-            ((a_r < max_a_merge) & (rd_cost <= budget))
-            | (a_r <= 2)
-            | ((a_r <= 6) & (best_d2 < 0.25))  # <= 1.5 px^2 @ 1x with dE < 0.50
-        )
-        if not np.any(do_merge):
-            break
-
-        # Resolve transitive merge chains safely via parent array (no cycles since area strictly rises or id rises)
-        parent = np.arange(n_reg, dtype=np.int32)
-        m_r = r_ids[do_merge]
-        m_nb = nb_ids[do_merge]
-        parent[m_r] = m_nb
-        # Path compression
-        for _step in range(12):
-            nxt = parent[parent]
-            if np.array_equal(nxt, parent):
-                break
-            parent = nxt
-
-        new_pal = reg_pal[parent]
-        cur_grid = new_pal[cc]
-
-    cc_final = sk_label(cur_grid + 1, connectivity=1) - 1
-    n_reg = int(cc_final.max()) + 1
+    pal_grid = inv_k[face_id].astype(np.int32)
+    reg_2x = (sk_label(pal_grid + 1, connectivity=1) - 1).astype(np.int32)
+    n_reg = int(reg_2x.max()) + 1
     reg_pal = np.zeros(n_reg, dtype=np.int32)
-    reg_pal[cc_final.ravel()] = cur_grid.ravel()
-    return cc_final.astype(np.int32), reg_pal
+    reg_pal[reg_2x.ravel()] = pal_grid.ravel()
+    return reg_2x, reg_pal, pal_rgbs, pal_labs
 
 
 def _enforce_gradient_step_cap_2x(
@@ -842,27 +313,22 @@ def _enforce_gradient_step_cap_2x(
     sr_smooth_2x: np.ndarray,
     bnd_2x: np.ndarray,
     *,
+    ic_2x: np.ndarray | None = None,
+    skel_2x: np.ndarray | None = None,
+    stroke_body_2x: np.ndarray | None = None,
     max_grad_steps: int = 8,
     allow_subdivide: bool = False,
+    jnd_base: float = 3.0,
+    pal_merge_jnd: float = 2.8,
+    a_ricco: float = 16.0,
+    y_flare: float = 0.025,
 ) -> tuple[np.ndarray, np.ndarray, list[str]]:
-    """Enforce per-gradient-domain maximum step count (`低=3阶 / 中=5阶 / 高=8阶 / 极致=14阶`).
-
-    1. Groups regions into V4-interior smooth gradient domains (connected ONLY across soft seams
-       where `seam_bnd < 0.20` and `dE < 0.22`; hard V4 linework & borders are NEVER crossed!).
-    2. Down-cap (`low=3`, `medium=5`, `high=8`): if a gradient domain has more than `max_grad_steps`
-       distinct color steps, greedily merges the lowest visual-distortion adjacent soft-seam pair
-       until that domain has `<= max_grad_steps` clean, balanced steps.
-    3. Up-stratify (`ultra=14`, `allow_subdivide=True`): for large smooth gradient domains whose
-       solid RMSE > 2.5 RGB, smoothly sub-stratifies along the domain's 1st color-PCA axis into up
-       to `max_grad_steps` silky local iso-bands (works on linear, curved, AND radial shading!).
-    """
+    """Enforce per-gradient-domain maximum step count (`低=3阶 / 中=5阶 / 高=8阶 / 极致=14阶`)."""
     n_reg = int(reg_2x.max()) + 1
     pal_list = [tuple(int(c) for c in row) for row in pal_rgbs.tolist()]
     if n_reg < 2 or max_grad_steps <= 0:
-        hexes = [f"#{r:02x}{g:02x}{b:02x}" for r, g, b in pal_list]
-        return reg_2x, reg_pal, hexes
+        return reg_2x, reg_pal, [f"#{r:02x}{g:02x}{b:02x}" for r, g, b in pal_list]
 
-    # Extract RAG with mean Stage 1 V4 boundary strength on every seam
     dh = reg_2x[:-1, :] != reg_2x[1:, :]
     ra_h, rb_h = reg_2x[:-1, :][dh], reg_2x[1:, :][dh]
     bh = np.maximum(bnd_2x[:-1, :][dh], bnd_2x[1:, :][dh])
@@ -875,8 +341,7 @@ def _enforce_gradient_step_cap_2x(
     rb = np.concatenate([rb_h, rb_v]).astype(np.int64)
     sb = np.concatenate([bh, bv]).astype(np.float64)
     if len(ra) == 0:
-        hexes = [f"#{r:02x}{g:02x}{b:02x}" for r, g, b in pal_list]
-        return reg_2x, reg_pal, hexes
+        return reg_2x, reg_pal, [f"#{r:02x}{g:02x}{b:02x}" for r, g, b in pal_list]
 
     lo = np.minimum(ra, rb)
     hi = np.maximum(ra, rb)
@@ -887,11 +352,18 @@ def _enforce_gradient_step_cap_2x(
     eb = (uk & 0xFFFFFFFF).astype(np.int32)
     seam_b = (bnd_sum / np.maximum(cnt, 1)).astype(np.float32)
 
+    areas = np.bincount(reg_2x.ravel(), minlength=n_reg).astype(np.int64)
+    mean_ic = (
+        (np.bincount(reg_2x.ravel(), weights=ic_2x.ravel(), minlength=n_reg) / np.maximum(areas, 1))
+        if ic_2x is not None
+        else None
+    )
+
     la = pal_plabs[reg_pal[ea]]
     lb = pal_plabs[reg_pal[eb]]
     de = np.sqrt((la[:, 0] - lb[:, 0]) ** 2 + 4.0 * ((la[:, 1] - lb[:, 1]) ** 2 + (la[:, 2] - lb[:, 2]) ** 2))
 
-    # Build V4-interior smooth gradient domains via Union-Find over soft seams only
+    # Build V4-interior smooth gradient domains via Union-Find over soft seams only (excluding V4 dark ridges)
     dom_par = list(range(n_reg))
 
     def _dfind(x: int) -> int:
@@ -900,25 +372,24 @@ def _enforce_gradient_step_cap_2x(
             x = dom_par[x]
         return x
 
-    soft_edges: list[tuple[int, int, float]] = []
-    for a, b, s_ab, d_ab in zip(ea.tolist(), eb.tolist(), seam_b.tolist(), de.tolist()):
-        if s_ab < 0.20 and d_ab < 0.22:
-            soft_edges.append((a, b, float(d_ab)))
-            ra_d, rb_d = _dfind(a), _dfind(b)
-            if ra_d != rb_d:
-                dom_par[rb_d] = ra_d
+    soft_mask = (seam_b < 0.20) & (de < 0.22)
+    if mean_ic is not None:
+        soft_mask &= (mean_ic[ea] < 0.24) & (mean_ic[eb] < 0.24)
+    soft_edges: list[tuple[int, int]] = []
+    for a, b in zip(ea[soft_mask].tolist(), eb[soft_mask].tolist()):
+        soft_edges.append((a, b))
+        ra_d, rb_d = _dfind(a), _dfind(b)
+        if ra_d != rb_d:
+            dom_par[rb_d] = ra_d
 
-    areas = np.bincount(reg_2x.ravel(), minlength=n_reg).astype(np.int64)
     dom_members: dict[int, list[int]] = {}
     for r in range(n_reg):
         dom_members.setdefault(_dfind(r), []).append(r)
-
     dom_edges: dict[int, list[tuple[int, int]]] = {}
-    for a, b, _ in soft_edges:
+    for a, b in soft_edges:
         dom_edges.setdefault(_dfind(a), []).append((a, b))
 
     # --- Case A: Down-Cap domains that exceed `max_grad_steps` distinct color steps ---
-    # Work on per-region RGB sums so merged bands get exact weighted-mean colors!
     r_flat = reg_2x.ravel()
     rgb_f = sr_smooth_2x.reshape(-1, 3).astype(np.float64)
     reg_rgb_sum = np.zeros((n_reg, 3), dtype=np.float64)
@@ -927,7 +398,6 @@ def _enforce_gradient_step_cap_2x(
 
     cur_pal = reg_pal.copy()
     reg_par = list(range(n_reg))
-    reg_area_cur = areas.copy()
 
     def _rfind(x: int) -> int:
         while reg_par[x] != x:
@@ -937,127 +407,171 @@ def _enforce_gradient_step_cap_2x(
 
     any_capped = False
     for d_root, members in dom_members.items():
-        if len(members) <= max_grad_steps:
-            continue
-        uniq_p = {int(cur_pal[r]) for r in members}
-        if len(uniq_p) <= max_grad_steps:
+        if len(members) <= max_grad_steps or len({int(cur_pal[r]) for r in members}) <= max_grad_steps:
             continue
         edges_d = dom_edges.get(d_root, [])
         if not edges_d:
             continue
 
-        # Build live region color in weighted toe-OKLab & iteratively merge lowest-distortion soft pair
-        # inside this domain until distinct step count <= `max_grad_steps`!
-        live_plab: dict[int, np.ndarray] = {r: pal_plabs[int(cur_pal[r])].astype(np.float64) for r in members}
-        live_rgb_s: dict[int, np.ndarray] = {r: reg_rgb_sum[r].copy() for r in members}
-        live_a: dict[int, int] = {r: int(areas[r]) for r in members}
+        live_plab = {r: pal_plabs[int(cur_pal[r])].astype(np.float64) for r in members}
+        live_rgb_s = {r: reg_rgb_sum[r].copy() for r in members}
+        live_a = {r: int(areas[r]) for r in members}
+        ver = {r: 0 for r in members}
+        adj: dict[int, set[int]] = {r: set() for r in members}
+        for u, v in edges_d:
+            if u != v:
+                adj[u].add(v)
+                adj[v].add(u)
 
-        while True:
-            roots_now = {_rfind(r) for r in members}
-            pals_now = {int(cur_pal[r]) for r in roots_now}
-            if len(pals_now) <= max_grad_steps or len(roots_now) <= max_grad_steps:
-                break
-            best_cost = 1e30
-            best_pair: tuple[int, int] | None = None
-            for u, v in edges_d:
-                ru, rv = _rfind(u), _rfind(v)
-                if ru == rv:
-                    continue
-                pu, pv = live_plab[ru], live_plab[rv]
-                dl = pu[0] - pv[0]
-                da = pu[1] - pv[1]
-                db = pu[2] - pv[2]
-                d2 = dl * dl + 4.0 * (da * da + db * db)
-                # Rate-distortion merge cost = harmonic area weight * dE^2
-                au, av = live_a[ru], live_a[rv]
-                cost = ((au * av) / max(float(au + av), 1.0)) * d2
-                if cost < best_cost:
-                    best_cost = cost
-                    best_pair = (ru, rv)
-            if best_pair is None:
-                break
-            ru, rv = best_pair
+        def _edge_cost(u: int, v: int) -> float:
+            pu, pv = live_plab[u], live_plab[v]
+            dl, da, db = pu[0] - pv[0], pu[1] - pv[1], pu[2] - pv[2]
+            au, av = live_a[u], live_a[v]
+            return ((au * av) / max(float(au + av), 1.0)) * (dl * dl + 4.0 * (da * da + db * db))
+
+        heap: list[tuple[float, int, int, int, int]] = []
+        for u, v in edges_d:
+            if u != v:
+                heapq.heappush(heap, (_edge_cost(u, v), u, v, 0, 0))
+
+        live_roots = set(members)
+        pal_ref_cnt: dict[int, int] = {}
+        for r in members:
+            p_r = int(cur_pal[r])
+            pal_ref_cnt[p_r] = pal_ref_cnt.get(p_r, 0) + 1
+
+        while len(live_roots) > max_grad_steps and len(pal_ref_cnt) > max_grad_steps and heap:
+            _, u0, v0, vu, vv = heapq.heappop(heap)
+            ru, rv = _rfind(u0), _rfind(v0)
+            if ru == rv:
+                continue
+            if ver[ru] != vu or ver[rv] != vv:
+                heapq.heappush(heap, (_edge_cost(ru, rv), ru, rv, ver[ru], ver[rv]))
+                continue
             if live_a[ru] < live_a[rv]:
                 ru, rv = rv, ru
+
             reg_par[rv] = ru
+            live_roots.discard(rv)
+            p_rv = int(cur_pal[rv])
+            pal_ref_cnt[p_rv] -= 1
+            if pal_ref_cnt[p_rv] <= 0:
+                del pal_ref_cnt[p_rv]
+
             live_a[ru] += live_a[rv]
             live_rgb_s[ru] += live_rgb_s[rv]
             mean_u8 = np.clip(np.rint(live_rgb_s[ru] / max(live_a[ru], 1)), 0, 255).astype(np.uint8)
             live_plab[ru] = srgb_to_toe_oklab(mean_u8).astype(np.float64)
+            ver[ru] += 1
             any_capped = True
 
-        # Assign refined exact mean colors for merged bands in this domain
-        for root in {_rfind(r) for r in members}:
+            for nb in list(adj[rv]):
+                rnb = _rfind(nb)
+                if rnb != ru:
+                    adj[ru].add(rnb)
+                    adj[rnb].add(ru)
+            adj[rv].clear()
+            for nb in list(adj[ru]):
+                rnb = _rfind(nb)
+                if rnb != ru:
+                    heapq.heappush(heap, (_edge_cost(ru, rnb), ru, rnb, ver[ru], ver[rnb]))
+
+        for root in live_roots:
             if live_a[root] > int(areas[root]):
                 mean_u8 = np.clip(np.rint(live_rgb_s[root] / max(live_a[root], 1)), 0, 255).astype(np.uint8)
-                new_pid = len(pal_list)
+                cur_pal[root] = len(pal_list)
                 pal_list.append((int(mean_u8[0]), int(mean_u8[1]), int(mean_u8[2])))
-                cur_pal[root] = new_pid
 
     if any_capped:
         lut = np.array([_rfind(r) for r in range(n_reg)], dtype=np.int32)
         pal_grid_new = cur_pal[lut[reg_2x]]
-        reg_2x = sk_label(pal_grid_new + 1, connectivity=1) - 1
+        reg_2x = (sk_label(pal_grid_new + 1, connectivity=1) - 1).astype(np.int32)
         n_reg = int(reg_2x.max()) + 1
         reg_pal = np.zeros(n_reg, dtype=np.int32)
         reg_pal[reg_2x.ravel()] = pal_grid_new.ravel()
 
-    # --- Case B: Up-Stratify (`ultra` 14-step solid mode!) along 1st Color-PCA axis inside smooth domains ---
-    if allow_subdivide and max_grad_steps >= 10:
+    # --- Case B: Up-Stratify (`ultra` 14-step solid mode) along smooth in-domain 1st Color-PCA field ---
+    if allow_subdivide and max_grad_steps >= 10 and not any_capped:
+        h2_u, w2_u = reg_2x.shape
         pal_grid_u = reg_pal[reg_2x].copy()
         changed_u = False
-        # Re-check large domains that were NOT capped
-        for d_root, members in dom_members.items():
+        for _, members in dom_members.items():
             tot_a = sum(int(areas[r]) for r in members)
             if tot_a < 4500 or len(members) >= max_grad_steps:
                 continue
-            # Check pixel-level RMSE of current solid bands inside this smooth domain
-            mem_mask = np.isin(reg_2x, members) if not any_capped else None
-            if mem_mask is None:
-                continue
-            ys, xs = np.nonzero(mem_mask)
+            dom_mask = np.isin(reg_2x, members)
+            ys, xs = np.nonzero(dom_mask)
             if len(ys) < 4000:
                 continue
             pix = sr_smooth_2x[ys, xs].astype(np.float64)
-            # Compute current solid approximation RMSE
             cur_rgb_arr = np.asarray(pal_list, dtype=np.float64)[pal_grid_u[ys, xs]]
-            cur_rmse = float(np.sqrt(np.mean((pix - cur_rgb_arr) ** 2)))
-            if cur_rmse < 2.6:
+            if float(np.sqrt(np.mean((pix - cur_rgb_arr) ** 2))) < 2.6:
                 continue
-            # 1D Color-PCA projection captures exact smooth iso-contours for linear, curved, AND radial shading!
             mu = np.mean(pix, axis=0)
             dc = pix - mu[None, :]
-            cov = (dc.T @ dc) / float(len(pix))
-            eigvals, eigvecs = np.linalg.eigh(cov)
-            axis = eigvecs[:, 2]  # leading color variance direction
-            proj = dc @ axis
-            p_lo = float(np.percentile(proj, 0.5))
-            p_hi = float(np.percentile(proj, 99.5))
+            _, eigvecs = np.linalg.eigh((dc.T @ dc) / float(len(pix)))
+            proj = (dc @ eigvecs[:, 2]).astype(np.float32)
+
+            # Spatially smooth scalar projection strictly inside domain bbox via normalized Gaussian
+            # convolution so pure flat-color gradient bands form silky contour ribbons (zero grain blotches!)
+            y0, y1 = int(ys.min()), int(ys.max()) + 1
+            x0, x1 = int(xs.min()), int(xs.max()) + 1
+            m_loc = dom_mask[y0:y1, x0:x1].astype(np.float32)
+            p_loc = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
+            p_loc[ys - y0, xs - x0] = proj
+            num_s = cv2.GaussianBlur(p_loc * m_loc, (0, 0), sigmaX=4.5, sigmaY=4.5, borderType=cv2.BORDER_REPLICATE)
+            den_s = cv2.GaussianBlur(m_loc, (0, 0), sigmaX=4.5, sigmaY=4.5, borderType=cv2.BORDER_REPLICATE)
+            proj_s = (num_s / np.maximum(den_s, 1e-6))[ys - y0, xs - x0]
+
+            p_lo, p_hi = float(np.percentile(proj_s, 0.5)), float(np.percentile(proj_s, 99.5))
             span = p_hi - p_lo
             if span < 12.0:
                 continue
-            k_target = min(int(max_grad_steps), max(len(members) + 3, int(round(span / 4.8))))
+            k_target = min(int(max_grad_steps), max(len(members) + 2, int(round(span / 5.5))))
             if k_target <= len(members):
                 continue
-            # Assign uniform iso-steps along `proj` -> clean evenly-spaced artistic gradient bands!
-            t_norm = np.clip((proj - p_lo) / span, 0.0, 0.9999)
-            bins = np.floor(t_norm * k_target).astype(np.int32)
-            base_pid = len(pal_list)
-            valid_bins = np.unique(bins)
+            bins = np.floor(np.clip((proj_s - p_lo) / span, 0.0, 0.9999) * k_target).astype(np.int32)
+            # Clean tiny quantization crumbs inside domain (< 48 subpixels) into adjacent smooth band
+            b_loc = np.full((y1 - y0, x1 - x0), -1, dtype=np.int32)
+            b_loc[ys - y0, xs - x0] = bins
+            cc_b = sk_label(b_loc + 1, connectivity=1)
+            cc_cnt_b = np.bincount(cc_b.ravel())
+            small_c = (cc_cnt_b < 48)
+            small_c[0] = False
+            if bool(np.any(small_c)):
+                tiny_m = small_c[cc_b] & (b_loc >= 0)
+                if bool(np.any(tiny_m)):
+                    good_m = (b_loc >= 0) & (~tiny_m)
+                    if bool(np.any(good_m)):
+                        _, idx_nn = ndi.distance_transform_edt(~good_m, return_indices=True)
+                        b_loc[tiny_m] = b_loc[idx_nn[0][tiny_m], idx_nn[1][tiny_m]]
+                        bins = b_loc[ys - y0, xs - x0]
+
             bin_to_pid = np.zeros(k_target, dtype=np.int32)
-            for b_i in valid_bins.tolist():
-                mb = bins == b_i
-                m_c = np.clip(np.rint(np.mean(pix[mb], axis=0)), 0, 255).astype(np.uint8)
+            for b_i in np.unique(bins).tolist():
+                m_c = np.clip(np.rint(np.mean(pix[bins == b_i], axis=0)), 0, 255).astype(np.uint8)
                 bin_to_pid[b_i] = len(pal_list)
                 pal_list.append((int(m_c[0]), int(m_c[1]), int(m_c[2])))
             pal_grid_u[ys, xs] = bin_to_pid[bins]
             changed_u = True
 
         if changed_u:
-            # Clean tiny 1-2 px artifacts inside subdivided domains via quick RD cleanup
-            pal_arr_u = np.asarray(pal_list, dtype=np.uint8)
-            plabs_u = srgb_to_toe_oklab(pal_arr_u)
-            reg_2x, reg_pal = _rate_distortion_rag_merge_2x(pal_grid_u, plabs_u, bnd_2x, rd_scale=0.55)
+            cc_u = (sk_label(pal_grid_u + 1, connectivity=1) - 1).astype(np.int32)
+            cc_u, n_u = mumford_shah_scielab_merge_2x(
+                cc_u, sr_smooth_2x, bnd_2x, int(cc_u.max()) + 1,
+                ic_2x=ic_2x,
+                skel_2x=skel_2x,
+                stroke_body_2x=stroke_body_2x,
+                jnd_base=max(1.6, float(jnd_base) * 0.90),
+                a_ricco=float(a_ricco),
+                along_stroke_mult=1.0,
+                y_flare=float(y_flare),
+            )
+            frgb_u = solve_inverse_psf_colors_2x(cc_u, n_u, sr_smooth_2x, sr_smooth_2x, n_iters=0)
+            reg_2x, reg_pal, pal_rgbs_u, _ = consolidate_palette_jnd(
+                cc_u, n_u, frgb_u, bnd_2x=bnd_2x, pal_merge_jnd=max(1.2, float(pal_merge_jnd) * 0.90), y_flare=float(y_flare),
+            )
+            pal_list = [tuple(int(c) for c in row) for row in pal_rgbs_u.tolist()]
 
     # Compact used palette entries
     used_p = np.unique(reg_pal)
@@ -1071,76 +585,353 @@ def _enforce_gradient_step_cap_2x(
     return reg_2x.astype(np.int32), reg_pal, final_hexes
 
 
+def _absorb_degenerate_specks_2x(
+    reg_2x: np.ndarray,
+    reg_pal: np.ndarray,
+    pal_hexes: list[str],
+    *,
+    max_speck_area_2x: int = 2,
+) -> tuple[np.ndarray, np.ndarray, list[str]]:
+    """Absorb 1-2 subpixel (<=0.5 px^2) orphan specks that otherwise collapse to zero-area SVG loops."""
+    if max_speck_area_2x <= 0 or reg_2x.size == 0:
+        return reg_2x, reg_pal, pal_hexes
+    n_reg = int(reg_2x.max()) + 1
+    if n_reg < 2:
+        return reg_2x, reg_pal, pal_hexes
+    areas = np.bincount(reg_2x.ravel(), minlength=n_reg)
+    small_r = (areas > 0) & (areas <= int(max_speck_area_2x))
+    if not bool(np.any(small_r)):
+        return reg_2x, reg_pal, pal_hexes
+    small_mask = small_r[reg_2x]
+    good_mask = ~small_mask
+    if not bool(np.any(good_mask)):
+        return reg_2x, reg_pal, pal_hexes
+
+    out = reg_2x.copy()
+    # Strictly 4-connected neighbor absorption so no diagonal checkerboard pinches are ever created
+    for _ in range(4):
+        if not bool(np.any(small_mask)):
+            break
+        cand = np.full_like(out, -1)
+        valid = ~small_mask
+        for sy, sx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            src_y0, src_y1 = max(0, -sy), out.shape[0] - max(0, sy)
+            dst_y0, dst_y1 = max(0, sy), out.shape[0] - max(0, -sy)
+            src_x0, src_x1 = max(0, -sx), out.shape[1] - max(0, sx)
+            dst_x0, dst_x1 = max(0, sx), out.shape[1] - max(0, -sx)
+            take = (
+                small_mask[dst_y0:dst_y1, dst_x0:dst_x1]
+                & (cand[dst_y0:dst_y1, dst_x0:dst_x1] < 0)
+                & valid[src_y0:src_y1, src_x0:src_x1]
+            )
+            cand[dst_y0:dst_y1, dst_x0:dst_x1][take] = out[src_y0:src_y1, src_x0:src_x1][take]
+        filled = small_mask & (cand >= 0)
+        if not bool(np.any(filled)):
+            break
+        out[filled] = cand[filled]
+        small_mask[filled] = False
+    if bool(np.any(small_mask)):
+        _, idx_nn = ndi.distance_transform_edt(small_mask, return_indices=True)
+        out[small_mask] = out[idx_nn[0][small_mask], idx_nn[1][small_mask]]
+
+    # Re-index surviving regions and drop any now-unused palette entries
+    uniq_r, inv_r = np.unique(out, return_inverse=True)
+    new_reg = inv_r.reshape(reg_2x.shape).astype(np.int32)
+    new_pal = reg_pal[uniq_r].astype(np.int32)
+    used_p = np.unique(new_pal)
+    remap = np.full(len(pal_hexes), -1, dtype=np.int32)
+    new_hexes: list[str] = []
+    for ni, op in enumerate(used_p.tolist()):
+        remap[op] = ni
+        new_hexes.append(pal_hexes[op])
+    new_pal = remap[new_pal].astype(np.int32)
+    return new_reg, new_pal, new_hexes
+
+
 def segment_unified_planar_2x(
     sr_2x: np.ndarray,
     v4,
     *,
     target_colors: int = 128,
+    exact_target_colors: int | None = None,
     unmix_iters: int = 2,
     rd_scale: float = 1.0,
     min_pal_dist: float = 0.015,
     max_grad_steps: int = 8,
     subdivide_gradients: bool = False,
+    jnd_base: float = 3.0,
+    pal_merge_jnd: float = 2.8,
+    a_ricco: float = 16.0,
+    csf_small_gain: float = 8.0,
+    y_flare: float = 0.025,
+    span_mult: float = 1.45,
+    min_region_area_2x: int = 2,
+    adaptive_cfg=None,
 ) -> tuple[np.ndarray, np.ndarray, list[str], np.ndarray]:
-    """Unified single-layer planar color partition at 2x resolution:
-      1. Interior-only gentle flat-zone bilateral denoise (`bnd_2x < 0.15`)
-      2. Non-shifting monotonic multi-scale AA/blur unmixing along V4 normal
-      3. Uniform weak-area-weighted OKLab palette (Pure Black pinned only)
-      4. 1-px colinear AA-sandwich collapse + neural-guided Potts MRF smoothing
-      5. Vectorized RAG thin colinear sliver split + Rate-Distortion region merge
-    """
+    """Unified single-layer planar color partition at 2x resolution (V5 CNN Skeleton + Plan A S-CIELAB)."""
+    del target_colors, rd_scale, min_pal_dist, csf_small_gain, span_mult
     h2, w2 = sr_2x.shape[:2]
-    bnd_2x = cv2.resize(v4.boundary.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
-    ic_2x = (
-        cv2.resize(v4.ink_center.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
-        if getattr(v4, "ink_center", None) is not None
-        else None
+    eff_jb = float(jnd_base) * (float(adaptive_cfg.jnd_base_mult) if adaptive_cfg is not None else 1.0)
+    eff_pal_jnd = float(pal_merge_jnd) * (float(adaptive_cfg.pal_jnd_mult) if adaptive_cfg is not None else 1.0)
+    eff_a_ricco = float(a_ricco) * (float(adaptive_cfg.a_ricco_mult) if adaptive_cfg is not None else 1.0)
+    bnd_2x = np.ascontiguousarray(
+        cv2.resize(v4.boundary.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR), dtype=np.float32
     )
     tx_2x = cv2.resize(v4.tx.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
     ty_2x = cv2.resize(v4.ty.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
 
-    # Two-scale pyramid boundary-blocked anisotropic gradient diffusion strictly inside V4 smooth interiors
+    # 1. Pyramid boundary-blocked anisotropic gradient interior smoothing
     sr_base = _diffuse_gradient_interiors_2x(sr_2x, bnd_2x, n_iters_half=18, n_iters_1x=10, sigma_b=0.14, sigma_c=0.085)
 
+    # 2. CNN Topological Line Skeleton Extraction (elevates lines, hairlines & outlines to First-Class Citizens!)
+    skel_field = extract_cnn_line_skeleton_2x(v4, sr_base)
+    ic_2x = skel_field.ic_2x
+
+    # 3. Plateau-guarded bilinear AA/blur unmixing along smooth V5 normal (100% protects `skel_2x`)
     if unmix_iters > 0:
-        sr_clean = unmix_aa_edges_2x(sr_base, bnd_2x, tx_2x, ty_2x, ink_center_2x=ic_2x, iters=unmix_iters)
-    else:
-        sr_clean = sr_base
-
-    pal_grid, pal_labs, pal_rgbs, plab_2x = quantize_palette_weak_area_oklab(
-        sr_clean,
-        target_colors=target_colors,
-        cw=2.4,
-        area_alpha=0.32,
-        pin_pure_black=True,
-        min_pal_dist=float(min_pal_dist),
-        min_dark_dist=0.042,
-    )
-    pal_srgb = pal_rgbs.astype(np.float32) * (1.0 / 255.0)
-    sr_srgb_2x = sr_2x.astype(np.float32) * (1.0 / 255.0)
-
-    # Step 4a: 1-px colinear AA-sandwich collapse (in sRGB [0..1] anchored to original sr_2x for zero width bias!)
-    grid = _collapse_colinear_aa_sandwiches_2x(pal_grid, pal_srgb, sr_srgb_2x, n_passes=2)
-
-    # Step 4b: Neural-guided Potts MRF spatial regularization (stronger in V4-free gradient zones -> clean continuous bands!)
-    grid = _potts_mrf_refine_2x(
-        grid, plab_2x, pal_labs, bnd_2x, cw=2.4, lam_flat=0.0075, lam_edge=0.0007, n_iters=4,
-    )
-
-    # Step 5a: Vectorized RAG thin colinear AA-sliver split (2 passes, protects V4 thin lineart spines!)
-    for _ in range(2):
-        grid, changed = _split_thin_colinear_slivers_rag(
-            grid, pal_srgb, sr_srgb_2x, ink_center_2x=ic_2x, max_area=320, max_thickness_ratio=1.25,
+        sr_clean = np.ascontiguousarray(
+            unmix_aa_edges_2x(
+                sr_base, bnd_2x, tx_2x, ty_2x,
+                ink_center_2x=ic_2x,
+                skel_2x=skel_field.skel_2x,
+                iters=unmix_iters,
+            ),
+            dtype=np.uint8,
         )
-        if not changed:
-            break
+    else:
+        sr_clean = np.ascontiguousarray(sr_base, dtype=np.uint8)
 
-    # Step 5b: Principled Rate-Distortion RAG merge (protects low-contrast colored hairlines & micro-pupils!)
-    reg_2x, reg_pal = _rate_distortion_rag_merge_2x(
-        grid, pal_labs, bnd_2x, ink_center_2x=ic_2x, rd_scale=rd_scale,
+    # 4. Phase F1: V5-Wall-Blocked Atomic Faces with First-Class CNN Stroke Isolation ("先成面")
+    plab_2x = srgb_to_toe_oklab(sr_clean)
+    plab_w = np.ascontiguousarray(_weighted_oklab_image_f32(plab_2x, cw=2.4), dtype=np.float32)
+    sr_srgb_2x = np.ascontiguousarray(sr_2x.astype(np.float32) * (1.0 / 255.0), dtype=np.float32)
+    cur_fid, n_f = grow_atomic_faces_2x(
+        plab_w, sr_srgb_2x, bnd_2x, ic_2x,
+        skel_2x=skel_field.skel_2x,
+        stroke_body_2x=skel_field.stroke_body_2x,
+        tau_step=0.040, tau_diam=0.036, tau_ridge_diam=0.150,
     )
 
-    # Step 6: Per-Gradient-Domain Step Cap / Ultra Sub-Stratification (`低3阶 / 中5阶 / 高8阶 / 极致14阶`)
+    # 5. Plan A Pass 1: First-Class Line + Bayesian S-CIELAB Mumford-Shah Active Merging
+    cur_fid, n_f = mumford_shah_scielab_merge_2x(
+        cur_fid, sr_clean, bnd_2x, n_f,
+        ic_2x=ic_2x,
+        skel_2x=skel_field.skel_2x,
+        stroke_body_2x=skel_field.stroke_body_2x,
+        jnd_base=eff_jb,
+        a_ricco=eff_a_ricco,
+        along_stroke_mult=1.0,
+        y_flare=float(y_flare),
+    )
+
+    # 5b. Early Dark Glow Cloud Absorption BEFORE AA-sliver splitting so vivid colored rims
+    # (e.g. green outline next to dark-green glow cloud) see true pure-black background instead
+    # of appearing colinear between yellow fill and dark-green glow!
+    jb = eff_jb
+    glow_mult = float(adaptive_cfg.glow_de_mult) if adaptive_cfg is not None else 1.0
+    glow_de_cap = (4.5 if jb < 2.4 else min(15.5, 13.5 + 0.8 * max(0.0, jb - 3.0))) * glow_mult
+    glow_kw = (
+        dict(
+            max_cloud_L=float(adaptive_cfg.glow_max_L),
+            max_cloud_rgb=float(adaptive_cfg.glow_max_rgb),
+            max_cloud_area=int(adaptive_cfg.glow_max_area),
+            valley_max_L=float(adaptive_cfg.glow_valley_L),
+            valley_max_rgb=float(adaptive_cfg.glow_valley_rgb),
+        )
+        if adaptive_cfg is not None
+        else {}
+    )
+    cur_fid, n_f = absorb_dark_glow_clouds_2x(
+        cur_fid, n_f, sr_clean, bnd_2x, ic_2x, skel_field.skel_2x, skel_field.stroke_body_2x,
+        max_glow_de=glow_de_cap,
+        max_passes=3,
+        y_flare=float(y_flare),
+        **glow_kw,
+    )
+
+    # 6. Plan A Move 2: Optical Colinear AA-Sliver Split (100% First-Class CNN Stroke immunity)
+    cur_fid, n_f = split_aa_slivers_energy_2x(
+        cur_fid, n_f, sr_clean, bnd_2x,
+        ic_2x=ic_2x,
+        skel_2x=skel_field.skel_2x,
+        stroke_body_2x=skel_field.stroke_body_2x,
+        jnd_base=eff_jb,
+        y_flare=float(y_flare),
+        max_passes=5,
+    )
+
+    # 7. Plan A Pass 2: Mumford-Shah Convergence on newly exposed neighbors
+    cur_fid, n_f = mumford_shah_scielab_merge_2x(
+        cur_fid, sr_clean, bnd_2x, n_f,
+        ic_2x=ic_2x,
+        skel_2x=skel_field.skel_2x,
+        stroke_body_2x=skel_field.stroke_body_2x,
+        jnd_base=eff_jb,
+        a_ricco=eff_a_ricco,
+        along_stroke_mult=1.0,
+        y_flare=float(y_flare),
+    )
+
+    # 7b. CNN Boundary-Constrained Color Filter + Follow-Up Dark Glow Absorption + Band & Stroke Unification
+    cur_fid, n_f = prune_cnn_boundary_slivers_2x(
+        cur_fid, n_f, sr_clean, bnd_2x, ic_2x,
+        max_passes=4,
+        y_flare=float(y_flare),
+    )
+    cur_fid, n_f = absorb_dark_glow_clouds_2x(
+        cur_fid, n_f, sr_clean, bnd_2x, ic_2x, skel_field.skel_2x, skel_field.stroke_body_2x,
+        max_glow_de=glow_de_cap,
+        max_passes=2,
+        y_flare=float(y_flare),
+        **glow_kw,
+    )
+    # Re-run AA sliver split on newly exposed dark-background edges after glow cloud removal
+    cur_fid, n_f = split_aa_slivers_energy_2x(
+        cur_fid, n_f, sr_clean, bnd_2x,
+        ic_2x=ic_2x,
+        skel_2x=skel_field.skel_2x,
+        stroke_body_2x=skel_field.stroke_body_2x,
+        jnd_base=eff_jb,
+        y_flare=float(y_flare),
+        max_passes=2,
+    )
+    cur_fid, n_f = mumford_shah_scielab_merge_2x(
+        cur_fid, sr_clean, bnd_2x, n_f,
+        ic_2x=ic_2x,
+        skel_2x=skel_field.skel_2x,
+        stroke_body_2x=skel_field.stroke_body_2x,
+        jnd_base=eff_jb,
+        a_ricco=eff_a_ricco,
+        along_stroke_mult=1.0,
+        y_flare=float(y_flare),
+    )
+    band_mult = float(adaptive_cfg.band_de_mult) if adaptive_cfg is not None else 1.0
+    stroke_mult = float(adaptive_cfg.stroke_de_mult) if adaptive_cfg is not None else 1.0
+    band_de_cap = (8.5 if jb < 2.4 else min(17.5, 16.0 + 1.0 * max(0.0, jb - 3.0))) * band_mult
+    cur_fid, n_f = merge_parallel_optical_split_bands_2x(
+        cur_fid, n_f, sr_clean, bnd_2x, skel_field.stroke_body_2x,
+        max_band_de=band_de_cap,
+        max_hue_deg=24.0 if jb < 2.4 else 32.0,
+        max_band_r=2.3,
+        max_band_area=2400,
+        max_passes=2,
+        y_flare=float(y_flare),
+    )
+    stroke_de_cap = min(18.0, max(12.0, 16.0 + 5.0 * min(0.0, jb - 3.0) + 1.5 * max(0.0, jb - 3.0))) * stroke_mult
+    stroke_hue_cap = 18.0 if jb < 2.4 else 22.0
+    cur_fid, n_f = unify_same_stroke_colors_2x(
+        cur_fid, n_f, sr_clean, bnd_2x, skel_field.skel_2x, skel_field.stroke_body_2x,
+        max_stroke_de=stroke_de_cap,
+        max_hue_deg=stroke_hue_cap,
+        min_shared_flank_cov=0.64 if jb < 2.4 else 0.58,
+        max_frag_area=int(adaptive_cfg.stroke_max_frag_area) if adaptive_cfg is not None else 600,
+        max_passes=2,
+        y_flare=float(y_flare),
+    )
+    cur_fid, n_f = complete_stroke_and_rim_paths_2x(
+        cur_fid, n_f, sr_clean, bnd_2x, ic_2x, skel_field.skel_2x,
+        max_passes=3,
+        max_sandwich_w=float(adaptive_cfg.sandwich_max_w) if adaptive_cfg is not None else 6.5,
+        dist_dark_rim=float(adaptive_cfg.sandwich_dist_dark) if adaptive_cfg is not None else 3.6,
+        interior_max_w=float(adaptive_cfg.sandwich_interior_max_w) if adaptive_cfg is not None else 18.0,
+        y_flare=float(y_flare),
+    )
+    if jb >= 2.4:
+        cur_fid, n_f = flatten_soft_inner_glow_bands_2x(
+            cur_fid, n_f, sr_clean, bnd_2x, ic_2x,
+            skel_2x=skel_field.skel_2x,
+            max_inner_de=min(17.5, 16.0 + 0.8 * max(0.0, jb - 3.0)) * stroke_mult,
+            max_inner_dl=13.5,
+            min_outer_dl=22.0,
+            y_flare=float(y_flare),
+        )
+        cur_fid, n_f = absorb_same_hue_shadow_terminator_rims_2x(
+            cur_fid, n_f, sr_clean, bnd_2x,
+            y_flare=float(y_flare),
+        )
+    # Unify wall-free low-span 2-3 piece cel-flat wobbles & small corner smudges (preserves multi-step gradients)
+    cur_fid, n_f = flatten_low_span_soft_compartments_2x(
+        cur_fid, n_f, sr_clean, bnd_2x, ic_2x,
+        skel_2x=skel_field.skel_2x,
+        jnd_base=eff_jb,
+        y_flare=float(y_flare),
+    )
+    # Post-unification AA-sliver sweep: cleans residual 2-flank AA rims exposed once strokes/rings unify
+    cur_fid, n_f = split_aa_slivers_energy_2x(
+        cur_fid, n_f, sr_clean, bnd_2x,
+        ic_2x=ic_2x,
+        skel_2x=skel_field.skel_2x,
+        stroke_body_2x=skel_field.stroke_body_2x,
+        jnd_base=eff_jb,
+        y_flare=float(y_flare),
+        max_passes=2,
+    )
+    # Purify enclosed multi-piece dirty dot clusters (e.g. AA-fractured beauty marks) & absorb sub-pixel crumbs
+    cur_fid, n_f = clean_micro_islands_and_specks_2x(
+        cur_fid, n_f, sr_clean, bnd_2x,
+        skel_2x=skel_field.skel_2x,
+        jnd_base=eff_jb,
+        y_flare=float(y_flare),
+    )
+    # Constant-width smooth rim bands around bright fills + short rim-gap bridging (geometry only)
+    pre_fid, n_pre = cur_fid, n_f
+    refine_halos = adaptive_cfg is not None and adaptive_cfg.refine_halos
+    if adaptive_cfg is None or adaptive_cfg.rim_reg_enabled:
+        rim_kw = (
+            dict(
+                sigma_w=float(adaptive_cfg.rim_sigma_w),
+                fill_sigma=float(adaptive_cfg.rim_fill_sigma),
+                outer_sigma=float(adaptive_cfg.rim_outer_sigma),
+                max_gap_reach=float(adaptive_cfg.rim_max_gap_reach),
+                refine_halos=refine_halos,
+            )
+            if adaptive_cfg is not None
+            else {}
+        )
+        cur_fid, n_f, rim_parent = regularize_rim_bands_2x(cur_fid, n_f, sr_clean, return_parent=True, **rim_kw)
+    else:
+        rim_parent = np.arange(n_f, dtype=np.int64)
+    # Global soft-vote smoothing of every shared sub-pixel boundary (knobs / notches / wedges / stair bumps)
+    sm_kw = (
+        dict(
+            sigma=float(adaptive_cfg.bnd_smooth_sigma),
+            n_iters=int(adaptive_cfg.bnd_smooth_iters),
+            protect_area=int(adaptive_cfg.bnd_protect_area),
+        )
+        if adaptive_cfg is not None
+        else {}
+    )
+    cur_fid, n_f, sm_parent = smooth_label_boundaries_2x(cur_fid, n_f, **sm_kw)
+    rim_parent = rim_parent[sm_parent]
+
+    # 8. Matrix-Free Inverse-PSF Pure Color Reconstruction + O(P) Mesopic Perceptual Palette Consolidation
+    # Colours are solved on the pre-regularization faces (true pixels) and inherited by the regularized geometry
+    debleed_s = float(adaptive_cfg.debleed_scale) if adaptive_cfg is not None else 1.0
+    vivid_c_ratio = float(adaptive_cfg.vivid_chroma_ratio) if adaptive_cfg is not None else 0.72
+    face_rgbs = solve_inverse_psf_colors_2x(
+        pre_fid, n_pre, sr_base, sr_clean, skel_2x=None, n_iters=5, debleed_scale=debleed_s,
+    )[rim_parent]
+    if refine_halos:
+        cur_fid, face_rgbs = refine_rim_contacts_2x(
+            cur_fid, sr_clean, face_rgbs, bnd_2x, float(adaptive_cfg.rim_max_gap_reach),
+        )
+        cur_fid, face_rgbs = stabilize_rim_chains_2x(
+            cur_fid, sr_clean, face_rgbs, bnd_2x, float(adaptive_cfg.rim_max_gap_reach),
+        )
+        n_f = len(face_rgbs)
+    reg_2x, reg_pal, pal_rgbs, pal_labs = consolidate_palette_jnd(
+        cur_fid,
+        n_f,
+        face_rgbs,
+        bnd_2x=bnd_2x,
+        pal_merge_jnd=eff_pal_jnd,
+        target_colors=exact_target_colors,
+        vivid_chroma_ratio=vivid_c_ratio,
+        y_flare=float(y_flare),
+    )
+
+    # 9. Per-Gradient-Domain Step Cap / Ultra Sub-Stratification (`低3 / 中5 / 高8 / 极致14`) + Final Palette Dedup
+    n_pre_cap = len(pal_rgbs)
     reg_2x, reg_pal, pal_hexes = _enforce_gradient_step_cap_2x(
         reg_2x,
         reg_pal,
@@ -1148,7 +939,41 @@ def segment_unified_planar_2x(
         pal_labs,
         sr_clean,
         bnd_2x,
+        ic_2x=ic_2x,
+        skel_2x=skel_field.skel_2x,
+        stroke_body_2x=skel_field.stroke_body_2x,
         max_grad_steps=int(max_grad_steps),
         allow_subdivide=bool(subdivide_gradients),
+        jnd_base=eff_jb,
+        pal_merge_jnd=eff_pal_jnd,
+        a_ricco=eff_a_ricco,
+        y_flare=float(y_flare),
     )
+    need_post_dedup = (not subdivide_gradients) and len(pal_hexes) > 1 and (
+        len(pal_hexes) > n_pre_cap
+        or (exact_target_colors is not None and len(pal_hexes) > int(exact_target_colors))
+    )
+    if need_post_dedup:
+        cap_rgbs = np.array(
+            [[int(hx[1:3], 16), int(hx[3:5], 16), int(hx[5:7], 16)] for hx in pal_hexes],
+            dtype=np.uint8,
+        )[reg_pal]
+        reg_2x, reg_pal, fin_rgbs, _ = consolidate_palette_jnd(
+            reg_2x,
+            int(reg_2x.max()) + 1,
+            cap_rgbs,
+            bnd_2x=bnd_2x,
+            pal_merge_jnd=eff_pal_jnd * 0.70,
+            target_colors=exact_target_colors,
+            small_boost=0.40,
+            disconnected_mult=1.0,
+            enable_pass2=False,
+            vivid_chroma_ratio=vivid_c_ratio,
+            y_flare=float(y_flare),
+        )
+        pal_hexes = [f"#{int(r):02x}{int(g):02x}{int(b):02x}" for r, g, b in fin_rgbs.tolist()]
+    if int(min_region_area_2x) > 0:
+        reg_2x, reg_pal, pal_hexes = _absorb_degenerate_specks_2x(
+            reg_2x, reg_pal, pal_hexes, max_speck_area_2x=int(min_region_area_2x),
+        )
     return reg_2x, reg_pal, pal_hexes, sr_clean

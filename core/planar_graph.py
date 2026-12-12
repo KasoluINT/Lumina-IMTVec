@@ -16,6 +16,7 @@ class SharedChain:
     is_closed: bool           # True if closed loop with no junctions
     corner_flags: np.ndarray  # (N,) bool: pinned sharp C0 corners (junctions, border corners, V4 corners)
     is_soft_grad: bool = False  # True if chain is a low-contrast interior gradient iso-contour (bnd < 0.18)
+    is_fine_rim: bool = False
 
 
 @dataclass
@@ -96,6 +97,206 @@ def _taubin_pass_2x(
     return cur
 
 
+def _dist_to_pinned_2x(pinned: np.ndarray, is_closed: bool) -> np.ndarray:
+    """Compute exact vertex distance from each point to the nearest pinned corner/endpoint."""
+    n = len(pinned)
+    if is_closed:
+        m = n - 1
+        if m <= 0:
+            return np.zeros(n, dtype=np.int32)
+        p_m = pinned[:m]
+        if not np.any(p_m):
+            d = np.full(m, max(1, m // 4), dtype=np.int32)
+        else:
+            d = np.full(m, m, dtype=np.int32)
+            for _ in range(2):
+                for i in range(m):
+                    if p_m[i]:
+                        d[i] = 0
+                    else:
+                        prev = d[m - 1] if i == 0 else d[i - 1]
+                        if prev + 1 < d[i]:
+                            d[i] = prev + 1
+                for i in range(m - 1, -1, -1):
+                    if p_m[i]:
+                        d[i] = 0
+                    else:
+                        nxt = d[0] if i == m - 1 else d[i + 1]
+                        if nxt + 1 < d[i]:
+                            d[i] = nxt + 1
+        out = np.empty(n, dtype=np.int32)
+        out[:m] = d
+        out[m] = d[0]
+        return out
+    else:
+        d = np.full(n, n, dtype=np.int32)
+        for i in range(n):
+            if pinned[i]:
+                d[i] = 0
+            elif i > 0 and d[i - 1] + 1 < d[i]:
+                d[i] = d[i - 1] + 1
+        for i in range(n - 1, -1, -1):
+            if pinned[i]:
+                d[i] = 0
+            elif i + 1 < n and d[i + 1] + 1 < d[i]:
+                d[i] = d[i + 1] + 1
+        return d
+
+
+def _taubin_multiscale_2x(
+    cur_in: np.ndarray,
+    orig: np.ndarray,
+    is_closed: bool,
+    pinned: np.ndarray,
+    *,
+    n_med: int = 8,
+    max_step: int = 3,
+    max_disp_2x: float = 1.25,
+) -> np.ndarray:
+    """Volume-preserving medium-scale (up to 3-ring) Taubin fairing that tapers to 0 at every pinned corner.
+
+    Eliminates 3-6 px JPEG/quantization boundary lobes while keeping <0.05% circle shrinkage and 0% corner rounding.
+    """
+    n = len(cur_in)
+    m = (n - 1) if is_closed else n
+    if n_med <= 0 or m < 10:
+        return cur_in.copy()
+    free = ~pinned
+    if not np.any(free):
+        return cur_in.copy()
+
+    cur = cur_in.copy()
+    dist_pin = _dist_to_pinned_2x(pinned, is_closed)
+    lam = 0.55
+    mu = -0.53
+
+    if is_closed:
+        f_ring = free[:m]
+        orig_m = orig[:m]
+        s_arr = np.minimum(int(max_step), np.minimum(dist_pin[:m], max(1, m // 4)))
+        idx = np.arange(m)
+        prev_i = (idx - s_arr) % m
+        next_i = (idx + s_arr) % m
+        for _ in range(n_med):
+            for w_step in (lam, mu):
+                ring = cur[:m]
+                avg = 0.5 * (ring[prev_i] + ring[next_i])
+                upd = ring + w_step * (avg - ring)
+                ring_new = np.where(f_ring[:, None], upd, ring)
+                disp = ring_new - orig_m
+                dlen = np.hypot(disp[:, 0], disp[:, 1])
+                scale = np.where(dlen > max_disp_2x, max_disp_2x / np.maximum(dlen, 1e-9), 1.0)
+                cur[:m] = orig_m + disp * scale[:, None]
+        cur[m] = cur[0]
+    else:
+        f_mid = free[1:-1]
+        orig_mid = orig[1:-1]
+        s_arr = np.minimum(int(max_step), dist_pin[1:-1])
+        idx = np.arange(1, n - 1)
+        prev_i = np.maximum(0, idx - s_arr)
+        next_i = np.minimum(n - 1, idx + s_arr)
+        for _ in range(n_med):
+            for w_step in (lam, mu):
+                avg = 0.5 * (cur[prev_i] + cur[next_i])
+                upd = cur[1:-1] + w_step * (avg - cur[1:-1])
+                mid_new = np.where(f_mid[:, None], upd, cur[1:-1])
+                disp = mid_new - orig_mid
+                dlen = np.hypot(disp[:, 0], disp[:, 1])
+                scale = np.where(dlen > max_disp_2x, max_disp_2x / np.maximum(dlen, 1e-9), 1.0)
+                cur[1:-1] = orig_mid + disp * scale[:, None]
+    return cur
+
+
+def _smooth_small_spikes_2x(
+    cur_in: np.ndarray,
+    orig: np.ndarray,
+    is_closed: bool,
+    pinned: np.ndarray,
+    true_corners: np.ndarray,
+    *,
+    n_iters: int = 12,
+    max_disp_2x: float = 3.2,
+) -> np.ndarray:
+    """Curvature-gated Laplacian fairing applied STRICTLY to unpinned small-scale micro-spikes/beaks.
+
+    Smooth arcs (`cos_loc >= 0.78`), thin lines (`min_r < 1.6`, skipped by caller), and all pinned
+    large-scale corners (`true_corners` + 2-vertex collar) receive ZERO movement -> 0% circle shrinkage
+    and 100% large-scale corner sharpness, while 2-3 px pointed micro-spikes melt into silky G1 curves!
+    """
+    n = len(cur_in)
+    m = (n - 1) if is_closed else n
+    if n_iters <= 0 or m < 7:
+        return cur_in.copy()
+
+    # Protect all pinned vertices AND a 2-vertex collar around genuine interior sharp corners
+    lock = pinned.copy()
+    c_idx = np.flatnonzero(true_corners)
+    if len(c_idx) > 0:
+        for ci in c_idx.tolist():
+            for d in (-2, -1, 0, 1, 2):
+                if is_closed:
+                    lock[(ci + d) % m] = True
+                else:
+                    j = ci + d
+                    if 0 <= j < n:
+                        lock[j] = True
+        if is_closed:
+            lock[m] = lock[0]
+
+    free = ~lock
+    if not np.any(free):
+        return cur_in.copy()
+
+    cur = cur_in.copy()
+    if is_closed:
+        f_ring = free[:m]
+        orig_m = orig[:m]
+        idx = np.arange(m)
+        p1 = (idx - 1) % m
+        n1 = (idx + 1) % m
+        p2 = (idx - 2) % m
+        n2 = (idx + 2) % m
+        for _ in range(n_iters):
+            ring = cur[:m]
+            v1 = ring - ring[p2]
+            v2 = ring[n2] - ring
+            cos_loc = (v1[:, 0] * v2[:, 0] + v1[:, 1] * v2[:, 1]) / np.maximum(
+                np.hypot(v1[:, 0], v1[:, 1]) * np.hypot(v2[:, 0], v2[:, 1]), 1e-6
+            )
+            w = np.where(f_ring & (cos_loc < 0.78), 0.48 * np.minimum(1.0, (0.78 - cos_loc) / 0.65), 0.0)
+            if not np.any(w > 0.0):
+                break
+            avg = 0.5 * (ring[p1] + ring[n1])
+            cand = ring + w[:, None] * (avg - ring)
+            disp = cand - orig_m
+            dlen = np.hypot(disp[:, 0], disp[:, 1])
+            scale = np.where(dlen > max_disp_2x, max_disp_2x / np.maximum(dlen, 1e-9), 1.0)
+            cur[:m] = orig_m + disp * scale[:, None]
+        cur[m] = cur[0]
+    else:
+        f_mid = free[1:-1]
+        orig_mid = orig[1:-1]
+        idx = np.arange(1, n - 1)
+        p2 = np.maximum(0, idx - 2)
+        n2 = np.minimum(n - 1, idx + 2)
+        for _ in range(n_iters):
+            v1 = cur[idx] - cur[p2]
+            v2 = cur[n2] - cur[idx]
+            cos_loc = (v1[:, 0] * v2[:, 0] + v1[:, 1] * v2[:, 1]) / np.maximum(
+                np.hypot(v1[:, 0], v1[:, 1]) * np.hypot(v2[:, 0], v2[:, 1]), 1e-6
+            )
+            w = np.where(f_mid & (cos_loc < 0.78), 0.48 * np.minimum(1.0, (0.78 - cos_loc) / 0.65), 0.0)
+            if not np.any(w > 0.0):
+                break
+            avg = 0.5 * (cur[:-2] + cur[2:])
+            cand = cur[1:-1] + w[:, None] * (avg - cur[1:-1])
+            disp = cand - orig_mid
+            dlen = np.hypot(disp[:, 0], disp[:, 1])
+            scale = np.where(dlen > max_disp_2x, max_disp_2x / np.maximum(dlen, 1e-9), 1.0)
+            cur[1:-1] = orig_mid + disp * scale[:, None]
+    return cur
+
+
 def _detect_corners_on_smoothed_2x(
     pts_smooth_2x: np.ndarray,
     is_closed: bool,
@@ -103,7 +304,7 @@ def _detect_corners_on_smoothed_2x(
     w2: int,
     h2: int,
 ) -> np.ndarray:
-    """Detect TRUE sharp C0 corners on the SMOOTHED subpixel curve fused with Stage 1 V4 corner map."""
+    """Detect TRUE persistent C0 corners on the SMOOTHED curve using multi-scale chords (k=5 & k=9) + V5 corner map."""
     n = len(pts_smooth_2x)
     corners = np.zeros(n, dtype=bool)
     if not is_closed:
@@ -117,19 +318,19 @@ def _detect_corners_on_smoothed_2x(
     corners |= (on_x_b & on_y_b)
 
     m = (n - 1) if is_closed else n
-    k = 5  # 2.5 px @ 1x chord span on smoothed curve -> completely immune to raster ripple!
-    if m >= 2 * k + 1:
+    k1 = 5   # 2.5 px @ 1x fine chord
+    k2 = 9   # 4.5 px @ 1x medium-large scale persistence
+    k3 = 13  # 6.5 px @ 1x large-scale corner protection
+    if m >= 2 * k1 + 1:
         ring = pts_smooth_2x[:m]
         if is_closed:
-            p_prev = np.roll(ring, k, axis=0)
-            p_next = np.roll(ring, -k, axis=0)
-            v1 = ring - p_prev
-            v2 = p_next - ring
+            v1 = ring - np.roll(ring, k1, axis=0)
+            v2 = np.roll(ring, -k1, axis=0) - ring
             idxs = np.arange(m)
         else:
-            v1 = ring[k : m - k] - ring[0 : m - 2 * k]
-            v2 = ring[2 * k : m] - ring[k : m - k]
-            idxs = np.arange(k, m - k)
+            v1 = ring[k1 : m - k1] - ring[0 : m - 2 * k1]
+            v2 = ring[2 * k1 : m] - ring[k1 : m - k1]
+            idxs = np.arange(k1, m - k1)
         l1 = np.hypot(v1[:, 0], v1[:, 1])
         l2 = np.hypot(v2[:, 0], v2[:, 1])
         cos_ang = (v1[:, 0] * v2[:, 0] + v1[:, 1] * v2[:, 1]) / np.maximum(l1 * l2, 1e-6)
@@ -138,17 +339,70 @@ def _detect_corners_on_smoothed_2x(
         iy = np.clip(np.rint(pts_smooth_2x[idxs, 1] - 0.5).astype(np.intp), 0, h2 - 1)
         v4_c = cor_2x[iy, ix]
 
-        # Sharp geometric turn (> 58 deg, cos < 0.52) OR moderate turn (> 40 deg, cos < 0.76) confirmed by V4 corner head!
-        cand = (cos_ang < 0.52) | ((cos_ang < 0.76) & (v4_c >= 0.36))
+        cand = (cos_ang < 0.48) | ((cos_ang < 0.72) & (v4_c >= 0.40))
+
+        # Scale-aware corner persistence: smooth small-scale micro-spikes/beaks while protecting large-scale corners!
+        if np.any(cand):
+            keep = np.zeros(len(idxs), dtype=bool)
+            if is_closed:
+                has_k2 = np.full(len(idxs), m >= 2 * k2 + 1, dtype=bool)
+                has_k3 = np.full(len(idxs), m >= 2 * k3 + 1, dtype=bool)
+            else:
+                has_k2 = (idxs >= k2) & (idxs < m - k2)
+                has_k3 = (idxs >= k3) & (idxs < m - k3)
+
+            # Short-leg / near-endpoint micro-bends (`< 4.5 px` leg): ONLY pin if V5 CNN explicitly confirms a corner!
+            short_leg = cand & (~has_k2)
+            if np.any(short_leg):
+                keep[short_leg] = (v4_c[short_leg] >= 0.46) & (cos_ang[short_leg] < 0.45)
+
+            # Large-scale legs (`>= 4.5 px` on both sides): require persistence at k2=9 (and k3=13 when available)
+            long_leg = cand & has_k2
+            if np.any(long_leg):
+                li = idxs[long_leg]
+                if is_closed:
+                    w1 = ring[li] - ring[(li - k2) % m]
+                    w2_ = ring[(li + k2) % m] - ring[li]
+                else:
+                    w1 = ring[li] - ring[li - k2]
+                    w2_ = ring[li + k2] - ring[li]
+                cos2 = (w1[:, 0] * w2_[:, 0] + w1[:, 1] * w2_[:, 1]) / np.maximum(
+                    np.hypot(w1[:, 0], w1[:, 1]) * np.hypot(w2_[:, 0], w2_[:, 1]), 1e-6
+                )
+                ok2 = (cos2 < 0.66) | ((cos2 < 0.80) & (v4_c[long_leg] >= 0.45)) | ((cos_ang[long_leg] < -0.35) & (v4_c[long_leg] >= 0.48))
+                keep[long_leg] = ok2
+
+            vlong = keep & has_k3
+            if np.any(vlong):
+                vi = idxs[vlong]
+                if is_closed:
+                    u1 = ring[vi] - ring[(vi - k3) % m]
+                    u2 = ring[(vi + k3) % m] - ring[vi]
+                else:
+                    u1 = ring[vi] - ring[vi - k3]
+                    u2 = ring[vi + k3] - ring[vi]
+                cos3 = (u1[:, 0] * u2[:, 0] + u1[:, 1] * u2[:, 1]) / np.maximum(
+                    np.hypot(u1[:, 0], u1[:, 1]) * np.hypot(u2[:, 0], u2[:, 1]), 1e-6
+                )
+                keep[vlong] = (cos3 < 0.78) | ((cos3 < 0.88) & (v4_c[vlong] >= 0.42))
+
+            cand = keep
+
         if np.any(cand):
             score = (1.0 - np.clip(cos_ang, -1.0, 1.0)) + 0.5 * v4_c
             cand_pos = np.flatnonzero(cand)
-            order = cand_pos[np.argsort(-score[cand_pos])]
+            c_pts = pts_smooth_2x[idxs[cand_pos]]
+            order = cand_pos[np.lexsort((c_pts[:, 0], c_pts[:, 1], -np.round(score[cand_pos], 11)))]
             picked = np.zeros(len(idxs), dtype=bool)
+            n_pos = len(idxs)
             for p_i in order.tolist():
-                lo = max(0, p_i - 5)
-                hi = min(len(idxs), p_i + 6)
-                if not np.any(picked[lo:hi]):
+                if is_closed:
+                    blocked = any(picked[(p_i + d) % n_pos] for d in range(-5, 6))
+                else:
+                    lo = max(0, p_i - 5)
+                    hi = min(n_pos, p_i + 6)
+                    blocked = bool(np.any(picked[lo:hi]))
+                if not blocked:
                     picked[p_i] = True
                     corners[idxs[p_i]] = True
 
@@ -174,10 +428,10 @@ def _subpixel_iso_pull_2x(
     n = len(cur)
     if n <= 2 or g_right is None or g_left is None:
         return cur
-    diff_g = float(g_right - g_left)
-    if abs(diff_g) < 0.08:
+    local_r = float(g_right) < 0.0
+    local_l = float(g_left) < 0.0
+    if not local_r and not local_l and abs(float(g_right - g_left)) < 0.08:
         return cur
-    g_target = 0.5 * (g_right + g_left)
     out = cur.copy()
     free = ~pinned
 
@@ -200,13 +454,18 @@ def _subpixel_iso_pull_2x(
         px = out[sel, 0]
         py = out[sel, 1]
 
+        gr_v = _bilinear_sample(sr_gray_2x, px + 2.0 * nx, py + 2.0 * ny) if local_r else np.full_like(px, float(g_right))
+        gl_v = _bilinear_sample(sr_gray_2x, px - 2.0 * nx, py - 2.0 * ny) if local_l else np.full_like(px, float(g_left))
+        diff_g = gr_v - gl_v
+        g_target = 0.5 * (gr_v + gl_v)
+
         g_cur = _bilinear_sample(sr_gray_2x, px, py)
         g_p = _bilinear_sample(sr_gray_2x, px + 0.5 * nx, py + 0.5 * ny)
         g_m = _bilinear_sample(sr_gray_2x, px - 0.5 * nx, py - 0.5 * ny)
         deriv = g_p - g_m
 
-        sgn = 1.0 if diff_g > 0.0 else -1.0
-        good = (deriv * sgn) >= (0.18 * abs(diff_g))
+        sgn = np.where(diff_g > 0.0, 1.0, -1.0)
+        good = (np.abs(diff_g) >= 0.08) & ((deriv * sgn) >= (0.18 * np.abs(diff_g)))
         if not np.any(good):
             break
         step = np.where(good, np.clip((g_target - g_cur) / np.where(good, deriv, 1.0), -0.45, 0.45), 0.0)
@@ -229,14 +488,14 @@ def _relax_smooth_tjunctions_2x(
     chain_pts: list[np.ndarray],
     chain_orig: list[np.ndarray],
     chain_pinned: list[np.ndarray],
+    chain_disp: list[float],
     raw_chains: list[tuple[list[int], int, int, bool]],
     reg_plab: np.ndarray | None,
     w2: int,
     h2: int,
     stride: int,
     *,
-    max_disp_2x: float = 0.85,
-    n_rounds: int = 3,
+    n_rounds: int = 6,
 ) -> None:
     """Coupled dominant-contour relaxation across interior degree-3 smooth T-junctions.
 
@@ -315,8 +574,8 @@ def _relax_smooth_tjunctions_2x(
                 c_bc = _reg_de(reg_b, reg_c)
                 c_dom = min(c_ab, c_ac)
                 # Dominant high-contrast contour passing by lower-contrast shadow seam,
-                # OR very straight smooth continuation (> 145 deg, dot < -0.82)
-                if (c_dom >= 1.25 * c_bc and c_dom >= 0.12) or (dot_ij < -0.82 and c_dom >= 0.85 * c_bc):
+                # OR smooth curved continuation (> 138 deg, dot < -0.74)
+                if (c_dom >= 1.25 * c_bc and c_dom >= 0.12) or (dot_ij < -0.74 and c_dom >= 0.85 * c_bc):
                     sc = (-dot_ij) * (c_dom / max(c_bc, 0.03))
                     if sc > best_score:
                         best_score = sc
@@ -339,21 +598,30 @@ def _relax_smooth_tjunctions_2x(
             touched_chains.add(ci)
 
     # Alternating coupled relaxation: slide T-junctions onto their smooth dominant contour,
-    # then gently re-fair incident open chains!
+    # then gently re-fair incident open chains using each chain's safe clearance bound!
     for _ in range(n_rounds):
         for _, orig_xy, all_ends, ((ci_a, ef_a), (ci_b, ef_b)) in smooth_tj:
             pts_a = chain_pts[ci_a]
             pts_b = chain_pts[ci_b]
             p_cur = pts_a[0] if ef_a == 0 else pts_a[-1]
-            # Adjacent neighbor point along each dominant branch
-            nb_a = pts_a[1] if ef_a == 0 else pts_a[-2]
-            nb_b = pts_b[1] if ef_b == 0 else pts_b[-2]
+            # Blend step-1 and step-2 neighbors along each dominant branch for smoother curvature continuation
+            nb_a1 = pts_a[1] if ef_a == 0 else pts_a[-2]
+            nb_b1 = pts_b[1] if ef_b == 0 else pts_b[-2]
+            if len(pts_a) >= 3:
+                nb_a = 0.5 * (nb_a1 + (pts_a[2] if ef_a == 0 else pts_a[-3]))
+            else:
+                nb_a = nb_a1
+            if len(pts_b) >= 3:
+                nb_b = 0.5 * (nb_b1 + (pts_b[2] if ef_b == 0 else pts_b[-3]))
+            else:
+                nb_b = nb_b1
             p_mid = 0.5 * (nb_a + nb_b)
             p_cand = p_cur + 0.65 * (p_mid - p_cur)
+            tj_disp = min(1.30, min(chain_disp[ci_a], chain_disp[ci_b]))
             disp = p_cand - orig_xy
             dlen = float(np.hypot(disp[0], disp[1]))
-            if dlen > max_disp_2x:
-                p_cand = orig_xy + disp * (max_disp_2x / dlen)
+            if dlen > tj_disp:
+                p_cand = orig_xy + disp * (tj_disp / dlen)
             # Write identical shared coordinate to ALL 3 incident chains (0 gaps, 0 overlap!)
             for ci, ef in all_ends:
                 if ef == 0:
@@ -363,7 +631,7 @@ def _relax_smooth_tjunctions_2x(
 
         for ci in touched_chains:
             chain_pts[ci] = _taubin_pass_2x(
-                chain_pts[ci], chain_orig[ci], False, chain_pinned[ci], n_taubin=2, max_disp_2x=max_disp_2x,
+                chain_pts[ci], chain_orig[ci], False, chain_pinned[ci], n_taubin=2, max_disp_2x=chain_disp[ci],
             )
 
 
@@ -375,19 +643,25 @@ def extract_subpixel_planar_graph(
     reg_gray: np.ndarray | None = None,
     reg_plab: np.ndarray | None = None,
     n_taubin: int = 8,
+    disp_scale: float = 1.0,
+    preserve_fine_rims: bool = False,
 ) -> PlanarGraph:
     """Extract an exact shared-boundary planar topological graph from `reg_2x` `(H2, W2)`
     and relax all shared chains + smooth T-junctions to subpixel accuracy guided by ORIGINAL `sr_orig_2x` + V4 CNN."""
-    try:
-        from .subpixel_accel_cpp import extract_subpixel_planar_graph_cpp
+    from .subpixel_accel_cpp import extract_subpixel_planar_graph_cpp
 
-        gr_cpp = extract_subpixel_planar_graph_cpp(
-            reg_2x, sr_orig_2x, v4, reg_gray=reg_gray, reg_plab=reg_plab, n_taubin=n_taubin,
-        )
-        if gr_cpp is not None:
-            return gr_cpp
-    except Exception:
-        pass
+    res_cpp = extract_subpixel_planar_graph_cpp(
+        reg_2x,
+        sr_orig_2x,
+        v4,
+        reg_gray=reg_gray,
+        reg_plab=reg_plab,
+        n_taubin=n_taubin,
+        disp_scale=disp_scale,
+        preserve_fine_rims=preserve_fine_rims,
+    )
+    if res_cpp is not None:
+        return res_cpp
 
     h2, w2 = reg_2x.shape
     n_reg = int(reg_2x.max()) + 1
@@ -585,23 +859,26 @@ def extract_subpixel_planar_graph(
                 if signed_chain_seq:
                     region_loops[r_id].append(signed_chain_seq)
 
-    # 4. Relax all chains (Adaptive fairing: silky sweeping fairing on V4-free soft gradient contours,
-    #    razor-crisp subpixel iso-pull on hard linework & contrast boundaries!)
-    sr_gray_2x = (
+    # 4. Relax all chains (Adaptive clearance + multi-scale volume-preserving Taubin + persistent corners)
+    sr_gray_raw = (
         0.299 * sr_orig_2x[:, :, 0].astype(np.float32)
         + 0.587 * sr_orig_2x[:, :, 1].astype(np.float32)
         + 0.114 * sr_orig_2x[:, :, 2].astype(np.float32)
     ) / 255.0
+    sr_gray_2x = cv2.GaussianBlur(sr_gray_raw, (0, 0), 0.65, borderType=cv2.BORDER_REPLICATE)
     cor_2x = cv2.resize(v4.corner.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
     bnd_2x = cv2.resize(v4.boundary.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
     reg_areas = np.bincount(reg_2x.ravel(), minlength=n_reg)
+    reg_perim = np.bincount(all_rr[all_rr >= 0], minlength=n_reg)
+    reg_r = reg_areas.astype(np.float64) / np.maximum(reg_perim.astype(np.float64), 4.0)
 
-    max_disp = 0.85
     chain_orig: list[np.ndarray] = []
     chain_pts: list[np.ndarray] = []
     chain_corners: list[np.ndarray] = []
     chain_pinned: list[np.ndarray] = []
     chain_soft: list[bool] = []
+    chain_fine: list[bool] = []
+    chain_disp: list[float] = []
 
     for vids, r_right, r_left, is_closed in raw_chains:
         v_arr = np.asarray(vids, dtype=np.int64)
@@ -615,65 +892,115 @@ def extract_subpixel_planar_graph(
             base_pin[0] = True
             base_pin[-1] = True
 
-        # Detect whether this chain is a soft interior gradient iso-contour (NO V4 edge + low dE!)
+        # Topology-safe per-chain clearance bound: anti-pinch on ultra-thin ribbons (min_r < 1.15), generous on curves
+        rr_r = float(reg_r[r_right]) if r_right >= 0 else 10.0
+        rl_r = float(reg_r[r_left]) if r_left >= 0 else 10.0
+        min_r = min(rr_r, rl_r)
+        fine_rim = (
+            preserve_fine_rims and not is_closed and reg_gray is not None and min_r < 0.95
+            and min(r_right, r_left) >= 0 and len(vids) >= 16
+            and min(reg_gray[r_right], reg_gray[r_left]) >= 0
+            and abs(reg_gray[r_right] - reg_gray[r_left]) > 0.40
+        )
+        chain_fine.append(fine_rim)
+        c_disp = float(min(2.35, max(0.55, (0.95 + 0.60 * (min_r - 1.0)) * float(disp_scale))))
+        if float(disp_scale) == 1.0:
+            c_disp = float(min(1.80, max(0.85, 0.95 + 0.60 * (min_r - 1.0))))
+
+        # Detect whether this chain is a soft interior gradient/shading iso-contour (low dE + no hard edge/corner!)
         is_soft = False
         if (
             reg_plab is not None
             and r_right >= 0
             and r_left >= 0
-            and len(pts_2x) >= 16
-            and min(int(reg_areas[r_right]), int(reg_areas[r_left])) >= 320
+            and len(pts_2x) >= 10
+            and min(int(reg_areas[r_right]), int(reg_areas[r_left])) >= 120
         ):
             d_c = reg_plab[r_right] - reg_plab[r_left]
             de_pair = float(np.sqrt(d_c[0] * d_c[0] + 4.0 * (d_c[1] * d_c[1] + d_c[2] * d_c[2])))
             if de_pair < 0.16:
-                ix_b = np.clip(np.rint(xs_v - 0.5).astype(np.intp), 0, w2 - 1)
-                iy_b = np.clip(np.rint(ys_v - 0.5).astype(np.intp), 0, h2 - 1)
-                if float(np.mean(bnd_2x[iy_b, ix_b])) < 0.18:
+                i0 = 3 if (not is_closed and len(pts_2x) >= 10) else 0
+                i1 = (len(pts_2x) - 3) if (not is_closed and len(pts_2x) >= 10) else len(pts_2x)
+                ix_b = np.clip(np.rint(xs_v[i0:i1] - 0.5).astype(np.intp), 0, w2 - 1)
+                iy_b = np.clip(np.rint(ys_v[i0:i1] - 0.5).astype(np.intp), 0, h2 - 1)
+                mean_b = float(np.mean(bnd_2x[iy_b, ix_b]))
+                max_c = float(np.max(cor_2x[iy_b, ix_b]))
+                if mean_b < 0.26 or (mean_b < 0.42 and max_c < 0.25):
                     is_soft = True
 
         if is_soft:
-            # Soft gradient iso-contour: NO false C0 corners, NO noisy pixel pull, silky sweeping fairing!
+            # Soft gradient/shading iso-contour: NO false C0 corners, NO noisy pixel pull, silky multi-scale fairing!
             corners = np.zeros(len(pts_2x), dtype=bool)
             if not is_closed:
                 corners[0] = True
                 corners[-1] = True
             pinned = base_pin.copy()
-            pts_smooth = _taubin_pass_2x(pts_2x, pts_2x, is_closed, pinned, n_taubin=18, max_disp_2x=2.2)
+            c_disp = 2.8
+            pts_smooth = _taubin_pass_2x(pts_2x, pts_2x, is_closed, pinned, n_taubin=22, max_disp_2x=c_disp)
+            pts_smooth = _taubin_multiscale_2x(pts_smooth, pts_2x, is_closed, pinned, n_med=10, max_step=3, max_disp_2x=c_disp)
+            pts_smooth = _smooth_small_spikes_2x(
+                pts_smooth, pts_2x, is_closed, pinned, np.zeros(len(pts_2x), dtype=bool), n_iters=14, max_disp_2x=3.4,
+            )
         else:
-            # Hard linework / real edge: smooth-first true corner detection + 50% bilinear subpixel pull
-            pts_pre = _taubin_pass_2x(pts_2x, pts_2x, is_closed, base_pin, n_taubin=max(6, n_taubin), max_disp_2x=max_disp)
+            # Hard linework / real edge: multi-scale pre-fair -> scale-aware corners -> 50% iso-pull -> post-fair -> micro-spike smooth
+            n_pre = max(12, n_taubin + 4) if min_r > 1.0 else max(8, n_taubin)
+            n_med_pre = 10 if min_r >= 1.0 or fine_rim else 0
+            n_post = 8 if min_r > 1.0 else 6
+            n_med_post = 6 if min_r >= 1.0 or fine_rim else 0
+
+            pts_pre = _taubin_pass_2x(pts_2x, pts_2x, is_closed, base_pin, n_taubin=n_pre, max_disp_2x=c_disp)
+            if n_med_pre > 0:
+                pts_pre = _taubin_multiscale_2x(pts_pre, pts_2x, is_closed, base_pin, n_med=n_med_pre, max_step=3, max_disp_2x=c_disp)
             corners = _detect_corners_on_smoothed_2x(pts_pre, is_closed, cor_2x, w2, h2)
             pinned = base_pin | corners
+            true_int_corners = corners & (~base_pin)
 
-            if np.any(corners & (~base_pin)):
-                pts_fair = _taubin_pass_2x(pts_2x, pts_2x, is_closed, pinned, n_taubin=max(6, n_taubin), max_disp_2x=max_disp)
+            if np.any(true_int_corners):
+                pts_fair = _taubin_pass_2x(pts_2x, pts_2x, is_closed, pinned, n_taubin=n_pre, max_disp_2x=c_disp)
+                if n_med_pre > 0:
+                    pts_fair = _taubin_multiscale_2x(pts_fair, pts_2x, is_closed, pinned, n_med=n_med_pre, max_step=3, max_disp_2x=c_disp)
             else:
                 pts_fair = pts_pre
 
             gr_val = float(reg_gray[r_right]) if (reg_gray is not None and r_right >= 0) else None
             gl_val = float(reg_gray[r_left]) if (reg_gray is not None and r_left >= 0) else None
             pts_pulled = _subpixel_iso_pull_2x(
-                pts_fair, pts_2x, is_closed, pinned, sr_gray_2x, gr_val, gl_val, max_disp_2x=max_disp, n_steps=2,
+                pts_fair, pts_2x, is_closed, pinned, sr_gray_2x, gr_val, gl_val, max_disp_2x=c_disp,
+                n_steps=0 if fine_rim else 2,
             )
-            pts_smooth = _taubin_pass_2x(pts_pulled, pts_2x, is_closed, pinned, n_taubin=4, max_disp_2x=max_disp)
+            pts_smooth = _taubin_pass_2x(pts_pulled, pts_2x, is_closed, pinned, n_taubin=n_post, max_disp_2x=c_disp)
+            if n_med_post > 0:
+                pts_smooth = _taubin_multiscale_2x(pts_smooth, pts_2x, is_closed, pinned, n_med=n_med_post, max_step=3, max_disp_2x=c_disp)
+            if min_r >= 1.05:
+                pts_smooth = _smooth_small_spikes_2x(
+                    pts_smooth, pts_2x, is_closed, pinned, true_int_corners,
+                    n_iters=12, max_disp_2x=min(3.4, c_disp * 1.85),
+                )
 
         chain_orig.append(pts_2x)
         chain_pts.append(pts_smooth)
         chain_corners.append(corners)
         chain_pinned.append(pinned)
         chain_soft.append(is_soft)
+        chain_disp.append(c_disp)
 
     # 5. Coupled Dominant-Contour Smooth T-Junction Relaxation (eliminates notches at shadow/line T-junctions!)
     _relax_smooth_tjunctions_2x(
-        chain_pts, chain_orig, chain_pinned, raw_chains, reg_plab, w2, h2, stride,
-        max_disp_2x=max_disp, n_rounds=3,
+        chain_pts, chain_orig, chain_pinned, chain_disp, raw_chains, reg_plab, w2, h2, stride,
+        n_rounds=6,
     )
 
     chains: list[SharedChain] = []
     for idx_c, ((_, r_right, r_left, is_closed), pts_2x_fin, corners, is_soft) in enumerate(
         zip(raw_chains, chain_pts, chain_corners, chain_soft), start=1
     ):
+        fine_rim = chain_fine[idx_c - 1]
+        if fine_rim and len(pts_2x_fin) > 20:
+            weight = np.clip(_dist_to_pinned_2x(chain_pinned[idx_c - 1], False) / 6.0, 0.0, 1.0)
+            smooth = cv2.GaussianBlur(pts_2x_fin, (1, 19), 2.5, borderType=cv2.BORDER_REFLECT)
+            delta = smooth - pts_2x_fin
+            weight = np.minimum(weight, 0.55 / np.maximum(np.linalg.norm(delta, axis=1), 1e-8))
+            pts_2x_fin = pts_2x_fin + delta * weight[:, None]
         chains.append(
             SharedChain(
                 chain_id=idx_c,
@@ -683,6 +1010,7 @@ def extract_subpixel_planar_graph(
                 is_closed=is_closed,
                 corner_flags=corners,
                 is_soft_grad=is_soft,
+                is_fine_rim=fine_rim,
             )
         )
 

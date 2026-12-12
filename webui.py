@@ -1,11 +1,10 @@
-"""Lumina-IMTVec · Subpixel-Vec Studio v3.0.2 WebUI Server (`python -B webui.py --port 8092`).
+"""Lumina-IMTVec · Subpixel-Vec Studio v3.1.0 WebUI Server (`python -B webui.py --port 8092`).
 
 Zero-framework multithreaded HTTP server built on Python standard library `ThreadingHTTPServer`:
-  - 4 Color Tiers (`low` 低 / `medium` 中 / `high` 高 / `ultra` 极致)
-  - Dual Gradient Modes (`solid` 纯色平滑分层 / `svg_gradient` 真 SVG 线性+椭圆径向渐变)
-  - Anti-seam underlay (`gap_filler_width=1.0`) + instant 1-click pure-fill zero-stroke export (`?pure_fill=1`)
-  - Interactive topological wireframe inspection (`?mode=wireframe`)
-  - Portable C++17 native acceleration (`core/_subpixel_accel_cpp.dll`)
+  - V5 Two-Stage Line-Boundary CNN + Lightweight ONNX Adaptive Meta-Parameter Predictor (`1.37 KB`)
+  - 4 Pure Flat-Color Stepped Gradient Tiers (`low` 低 / `medium` 中 / `high` 高 / `ultra` 极致)
+  - Native Lumina Layer Studio top-level flat `<path>` output + byte-fast-strip anti-seam underlay
+  - 1-click pure zero-stroke Lumina 3D SVG export (`?pure_fill=1`) & topological wireframe (`?mode=wireframe`)
   - Persistent history (`data/jobs.json`) + non-blocking GitHub release notifier (`KasoluINT/Lumina-IMTVec`)
 """
 from __future__ import annotations
@@ -46,12 +45,14 @@ OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 PARENT_PROJECT = "Lumina-IMTVec"
 SUBPROJECT_NAME = "Lumina-Subpixel-Vec"
-RELEASE_VERSION = "3.0.2"
+RELEASE_VERSION = "3.1.0"
 GITHUB_REPO = "KasoluINT/Lumina-IMTVec"
+_VALID_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
-_UPDATE_CACHE_TTL = 600.0
+_UPDATE_CACHE_TTL_OK = 600.0
+_UPDATE_CACHE_TTL_FAIL = 15.0
 _update_cache_lock = threading.Lock()
-_update_cache: dict[str, object] = {"ts": 0.0, "data": None}
+_update_cache: dict[str, object] = {"ts": 0.0, "ok": False, "data": None}
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 THUMB_PX = 240
 VOLATILE_KEYS = ("progress", "stage")
@@ -61,16 +62,77 @@ jobs_lock = threading.Lock()
 worker_sem = threading.Semaphore(1)
 
 
-def _parse_semver(v: str) -> tuple[int, ...]:
-    nums = re.findall(r"\d+", str(v or ""))
-    return tuple(int(x) for x in nums[:4]) if nums else (0,)
+def _parse_semver(v: str) -> tuple[int, int, int, int]:
+    nums = [int(x) for x in re.findall(r"\d+", str(v or ""))[:4]]
+    while len(nums) < 4:
+        nums.append(0)
+    return (nums[0], nums[1], nums[2], nums[3])
 
 
-def _check_remote_update() -> dict[str, object]:
+def _fetch_latest_github_release() -> tuple[str, str, str, str]:
+    """Try 3 independent GitHub endpoints (redirect -> REST API -> Atom feed) to bypass 60/hr API rate limits."""
+    import urllib.request
+
+    ua = f"Lumina-IMTVec/{RELEASE_VERSION}"
+    default_url = f"https://github.com/{GITHUB_REPO}/releases/latest"
+
+    # 1. Direct /releases/latest HTTP redirect (zero API rate limit, lightweight & reliable)
+    try:
+        req = urllib.request.Request(default_url, headers={"User-Agent": ua}, method="HEAD")
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            final_url = str(resp.geturl() or "")
+        m = re.search(r"/releases/tag/([^/?#]+)", final_url)
+        if m:
+            tag = m.group(1).strip()
+            latest_v = tag.lstrip("vV")
+            if latest_v:
+                return latest_v, final_url, tag, "redirect"
+    except Exception:
+        pass
+
+    # 2. GitHub REST API (gives full release title when within rate limit)
+    try:
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+            headers={"Accept": "application/vnd.github+json", "User-Agent": ua},
+        )
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        tag = str(payload.get("tag_name") or "").strip()
+        latest_v = tag.lstrip("vV")
+        if latest_v:
+            return latest_v, str(payload.get("html_url") or default_url), str(payload.get("name") or tag), "api"
+    except Exception:
+        pass
+
+    # 3. GitHub Releases Atom feed (zero API rate limit XML fallback)
+    try:
+        req = urllib.request.Request(
+            f"https://github.com/{GITHUB_REPO}/releases.atom",
+            headers={"User-Agent": ua},
+        )
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            xml_txt = resp.read().decode("utf-8", errors="replace")
+        m = re.search(r'href="(https://github\.com/[^"]+/releases/tag/([^"]+))"', xml_txt)
+        if m:
+            url_tag, tag = m.group(1).strip(), m.group(2).strip()
+            latest_v = tag.lstrip("vV")
+            if latest_v:
+                return latest_v, url_tag, tag, "atom"
+    except Exception:
+        pass
+
+    return "", default_url, "", "none"
+
+
+def _check_remote_update(*, force: bool = False) -> dict[str, object]:
     now = time.time()
-    with _update_cache_lock:
-        if _update_cache["data"] is not None and (now - float(_update_cache["ts"])) < _UPDATE_CACHE_TTL:
-            return dict(_update_cache["data"])  # type: ignore[arg-type]
+    if not force:
+        with _update_cache_lock:
+            cached = _update_cache["data"]
+            ttl = _UPDATE_CACHE_TTL_OK if _update_cache["ok"] else _UPDATE_CACHE_TTL_FAIL
+            if cached is not None and (now - float(_update_cache["ts"])) < ttl:
+                return dict(cached)  # type: ignore[arg-type]
 
     result: dict[str, object] = {
         "ok": False,
@@ -79,35 +141,23 @@ def _check_remote_update() -> dict[str, object]:
         "has_update": False,
         "release_url": f"https://github.com/{GITHUB_REPO}/releases/latest",
         "release_name": "",
+        "source": "none",
     }
-    try:
-        import urllib.request
-
-        req = urllib.request.Request(
-            f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
-            headers={
-                "Accept": "application/vnd.github+json",
-                "User-Agent": f"Lumina-IMTVec/{RELEASE_VERSION}",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=4.0) as resp:
-            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-        tag = str(payload.get("tag_name") or "").strip()
-        latest_v = tag.lstrip("vV")
-        if latest_v:
-            result = {
-                "ok": True,
-                "current_version": RELEASE_VERSION,
-                "latest_version": latest_v,
-                "has_update": _parse_semver(latest_v) > _parse_semver(RELEASE_VERSION),
-                "release_url": str(payload.get("html_url") or result["release_url"]),
-                "release_name": str(payload.get("name") or tag),
-            }
-    except Exception:
-        pass
+    latest_v, rel_url, rel_name, src = _fetch_latest_github_release()
+    if latest_v:
+        result = {
+            "ok": True,
+            "current_version": RELEASE_VERSION,
+            "latest_version": latest_v,
+            "has_update": _parse_semver(latest_v) > _parse_semver(RELEASE_VERSION),
+            "release_url": rel_url,
+            "release_name": rel_name,
+            "source": src,
+        }
 
     with _update_cache_lock:
         _update_cache["ts"] = now
+        _update_cache["ok"] = bool(result["ok"])
         _update_cache["data"] = dict(result)
     return result
 
@@ -124,8 +174,19 @@ def _detect_onnx_providers() -> list[str]:
 def _save_jobs_locked() -> None:
     tmp = JOBS_FILE.with_suffix(".tmp")
     clean = {jid: {k: v for k, v in rec.items() if k not in VOLATILE_KEYS} for jid, rec in jobs.items()}
-    tmp.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, JOBS_FILE)
+    payload = json.dumps(clean, ensure_ascii=False, indent=2)
+    tmp.write_text(payload, encoding="utf-8")
+    for attempt in range(5):
+        try:
+            os.replace(tmp, JOBS_FILE)
+            return
+        except PermissionError:
+            time.sleep(0.03 * (attempt + 1))
+    JOBS_FILE.write_text(payload, encoding="utf-8")
+    try:
+        tmp.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _load_jobs() -> None:
@@ -169,22 +230,48 @@ def _make_thumb(src_path: Path, dst_path: Path) -> None:
 
 
 def _strip_gap_filler(svg_text: str) -> str:
-    """Instantly strip `<g id="gap-filler" ...>...</g>` for pure zero-stroke CAD/3D export."""
-    return re.sub(r'\s*<g id="gap-filler"[^>]*>.*?</g>', "", svg_text, flags=re.DOTALL)
+    """Instantly strip display-only gap-filler strokes & group wrappers for pure zero-stroke Lumina/CAD 3D export."""
+    out = re.sub(r'\s*<g id="gap-filler"[^>]*>.*?</g>', "", svg_text, flags=re.DOTALL)
+    out = re.sub(r'\s*<path\b[^>]*\bclass="[^"]*\bqq3d-gap-filler\b[^"]*"[^>]*/>', "", out)
+    # Unwrap `<g id="planar-fills">` if present so output is strictly top-level `<path>` for Lumina fast parser
+    out = re.sub(r'\s*<g id="planar-fills"[^>]*>\s*', "\n", out)
+    out = re.sub(r'\s*</g>\s*</svg>', "\n</svg>", out)
+    return out
 
 
 def _to_wireframe_svg(svg_text: str) -> str:
-    """Convert planar SVG into a crisp topological shared-boundary wireframe preview."""
-    base = _strip_gap_filler(svg_text)
+    """Convert planar SVG (grouped or top-level Lumina format) into a crisp topological shared-boundary wireframe."""
+    base = re.sub(r'\s*<g id="gap-filler"[^>]*>.*?</g>', "", svg_text, flags=re.DOTALL)
+    base = re.sub(r'\s*<path\b[^>]*\bclass="[^"]*\bqq3d-gap-filler\b[^"]*"[^>]*/>', "", base)
     base = re.sub(r"\s*<defs>.*?</defs>", "", base, flags=re.DOTALL)
-    base = re.sub(
-        r'<g id="planar-fills"[^>]*>',
-        '<g id="planar-fills" fill="rgba(56,189,248,0.06)" stroke="#38bdf8" stroke-width="0.65" vector-effect="non-scaling-stroke">',
-        base,
-        count=1,
-    )
-    base = re.sub(r'\sfill="[^"]*"', "", base)
+    if 'id="planar-fills"' in base:
+        base = re.sub(
+            r'<g id="planar-fills"[^>]*>',
+            '<g id="planar-fills" fill="rgba(56,189,248,0.06)" stroke="#38bdf8" stroke-width="0.65" vector-effect="non-scaling-stroke">',
+            base,
+            count=1,
+        )
+        base = re.sub(r'\sfill="[^"]*"', "", base)
+        base = re.sub(r'\sstroke="none"', "", base)
+    else:
+        base = re.sub(r'\sfill="[^"]*"', ' fill="rgba(56,189,248,0.06)"', base)
+        base = re.sub(
+            r'\sstroke="none"',
+            ' stroke="#38bdf8" stroke-width="0.65" vector-effect="non-scaling-stroke"',
+            base,
+        )
     return base
+
+
+def _decode_multipart_filename(raw_name: str) -> str:
+    """Repair UTF-8 filenames mojibaked via latin-1 by HTTP/MIME header parsers."""
+    try:
+        repaired = raw_name.encode("latin-1").decode("utf-8")
+        if repaired:
+            return repaired
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        pass
+    return raw_name
 
 
 def _parse_multipart(content_type: str, body: bytes) -> tuple[dict[str, str], dict[str, tuple[str, bytes]]]:
@@ -201,7 +288,7 @@ def _parse_multipart(content_type: str, body: bytes) -> tuple[dict[str, str], di
         filename = part.get_filename()
         payload = part.get_payload(decode=True) or b""
         if filename is not None:
-            files[str(name)] = (str(filename), payload)
+            files[str(name)] = (_decode_multipart_filename(str(filename)), payload)
         else:
             fields[str(name)] = payload.decode("utf-8", errors="replace").strip()
     return fields, files
@@ -209,6 +296,9 @@ def _parse_multipart(content_type: str, body: bytes) -> tuple[dict[str, str], di
 
 def _run_vectorize_job(jid: str, src_path: Path, params: dict) -> None:
     with worker_sem:
+        with jobs_lock:
+            if jid not in jobs or not src_path.is_file():
+                return
         _update_job(jid, status="running", progress=0.02, stage="进入亚像素引擎队列...")
         try:
             def _on_prog(p: float, msg: str) -> None:
@@ -221,10 +311,16 @@ def _run_vectorize_job(jid: str, src_path: Path, params: dict) -> None:
                 tol=params.get("tol"),
                 preprocess_mode=str(params.get("preprocess_mode", "auto")),
                 gap_filler_width=float(params.get("gap_filler_width", 1.0)),
-                gradient_mode=str(params.get("gradient_mode", "svg_gradient")),
+                gradient_mode=str(params.get("gradient_mode", "solid")),
+                output_profile=str(params.get("output_profile", "auto")),
+                auto_params=str(params.get("auto_params", "model")),
                 max_grad_rmse=params.get("max_grad_rmse"),
                 progress_cb=_on_prog,
             )
+
+            with jobs_lock:
+                if jid not in jobs:
+                    return
 
             svg_out = OUT_DIR / f"{jid}.svg"
             svg_out.write_text(res.svg_text, encoding="utf-8")
@@ -344,7 +440,8 @@ class StudioHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/check_update":
-            self._send_json(200, _check_remote_update())
+            force = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
+            self._send_json(200, _check_remote_update(force=force))
             return
 
         if path == "/api/jobs":
@@ -369,7 +466,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                 self._send_bytes(404, b"bad file path", "text/plain")
                 return
             _, jid, kind = parts
-            if not re.fullmatch(r"[a-f0-9]{8,32}", jid):
+            if not _VALID_JOB_ID_RE.fullmatch(jid):
                 self._send_bytes(400, b"invalid job id", "text/plain")
                 return
 
@@ -489,13 +586,15 @@ class StudioHandler(BaseHTTPRequestHandler):
             "target_colors": _opt_int("target_colors"),
             "tol": _opt_float("tol"),
             "preprocess_mode": fields.get("preprocess_mode") or "auto",
-            "gradient_mode": fields.get("gradient_mode") or "svg_gradient",
+            "gradient_mode": fields.get("gradient_mode") or "solid",
+            "output_profile": fields.get("output_profile") or "auto",
+            "auto_params": fields.get("auto_params") or "model",
             "gap_filler_width": float(fields.get("gap_filler_width") or "1.0"),
             "max_grad_rmse": _opt_float("max_grad_rmse"),
         }
 
         re_jid = fields.get("reprocess_job_id", "").strip()
-        if re_jid and re.fullmatch(r"[a-f0-9]{8,32}", re_jid) and (UP_DIR / f"{re_jid}.source").is_file():
+        if re_jid and _VALID_JOB_ID_RE.fullmatch(re_jid) and (UP_DIR / f"{re_jid}.source").is_file():
             src_path = UP_DIR / f"{re_jid}.source"
             with jobs_lock:
                 old_rec = jobs.get(re_jid) or {}
@@ -545,16 +644,24 @@ class StudioHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "unknown endpoint"})
             return
         qs = parse_qs(parsed.query)
-        jid = (qs.get("id") or [""])[0]
-        if not re.fullmatch(r"[a-f0-9]{8,32}", jid):
+        jid = (qs.get("id") or [""])[0].strip()
+        if not _VALID_JOB_ID_RE.fullmatch(jid):
             self._send_json(400, {"error": "invalid id"})
             return
         with jobs_lock:
             jobs.pop(jid, None)
             _save_jobs_locked()
-        for p in (UP_DIR / f"{jid}.source", OUT_DIR / f"{jid}.svg", OUT_DIR / f"{jid}.png", OUT_DIR / f"{jid}.thumb.jpg"):
-            p.unlink(missing_ok=True)
-        self._send_json(200, {"ok": True})
+        for p in (
+            UP_DIR / f"{jid}.source",
+            OUT_DIR / f"{jid}.svg",
+            OUT_DIR / f"{jid}.png",
+            OUT_DIR / f"{jid}.thumb.jpg",
+        ):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._send_json(200, {"ok": True, "id": jid})
 
 
 def main(argv: list[str] | None = None) -> int:

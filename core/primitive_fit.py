@@ -219,15 +219,58 @@ def _try_fit_cubic(pts: np.ndarray, tol: float) -> tuple[bool, Primitive | None,
     return False, None, wi + 1
 
 
+def _merge_collinear_lines(start_pt: tuple[float, float], prims: list[Primitive], col_tol: float = 0.035) -> list[Primitive]:
+    """Collapse consecutive collinear `L` segments along the same straight edge into a single `L`."""
+    if len(prims) < 2:
+        return prims
+    out: list[Primitive] = []
+    cur_start = start_pt
+    for pr in prims:
+        if pr[0] == "L" and out and out[-1][0] == "L":
+            p0x, p0y = cur_start
+            p1x, p1y = float(out[-1][1]), float(out[-1][2])
+            p2x, p2y = float(pr[1]), float(pr[2])
+            vx, vy = p2x - p0x, p2y - p0y
+            L2 = vx * vx + vy * vy
+            if L2 <= 1e-10:
+                out[-1] = ("L", p2x, p2y)
+                continue
+            wx, wy = p1x - p0x, p1y - p0y
+            dot = wx * vx + wy * vy
+            if 0.0 <= dot <= L2:
+                t = dot / L2
+                perp = math.hypot(wx - t * vx, wy - t * vy)
+                if perp <= col_tol:
+                    out[-1] = ("L", p2x, p2y)
+                    continue
+        if out:
+            cur_start = (float(out[-1][-2]), float(out[-1][-1]))
+        out.append(pr)
+    return out
+
+
 def _fit_smooth_segment(pts: np.ndarray, tol: float, depth: int = 0) -> list[Primitive]:
-    """Recursively fit a corner-free polyline segment with hierarchical `L -> A -> Q -> C` primitives."""
+    """Recursively fit a corner-free polyline segment with hierarchical `L -> A -> Q -> C` primitives.
+
+    Crucially avoids turning curved sub-arcs (`depth > 0` or short chords) into jagged polygonal `L`
+    facets: `L` is emitted only when the span is genuinely straight (`me <= 0.06` on curved splits,
+    or low deflection ratio `me / chord <= 0.024` on top-level straight edges), so smooth curves
+    compile into compact `Q` / `A` / `C` Béziers & arcs with fewer 3MF wall vertices.
+    """
     n = len(pts)
     if n <= 1:
         return []
     if n == 2:
         return [("L", float(pts[1, 0]), float(pts[1, 1]))]
 
-    ok_l, _, wi_l = _try_fit_line(pts, tol)
+    chord_len = float(math.hypot(pts[-1, 0] - pts[0, 0], pts[-1, 1] - pts[0, 1]))
+    if depth == 0:
+        line_tol = min(tol, max(0.075, min(tol, 0.025 * chord_len)))
+    else:
+        # Parent span already failed L/A/Q/C -> this is a curved contour; only emit L if virtually flat
+        line_tol = min(0.055, 0.20 * tol)
+
+    ok_l, me_l, _ = _try_fit_line(pts, line_tol)
     if ok_l:
         return [("L", float(pts[-1, 0]), float(pts[-1, 1]))]
 
@@ -242,6 +285,10 @@ def _fit_smooth_segment(pts: np.ndarray, tol: float, depth: int = 0) -> list[Pri
     ok_c, prim_c, wi_c = _try_fit_cubic(pts, tol)
     if ok_c and prim_c is not None:
         return [prim_c]
+
+    # Fallback: if a short 3-4 pt segment had wild Q overshoot yet lies within `tol` of its chord, use 1 L instead of 2-3 Ls
+    if n <= 4 and me_l <= tol:
+        return [("L", float(pts[-1, 0]), float(pts[-1, 1]))]
 
     if depth >= 14 or n <= 3:
         return [("L", float(pts[k, 0]), float(pts[k, 1])) for k in range(1, n)]
@@ -262,20 +309,21 @@ def fit_shared_chain(chain: SharedChain, tol: float = 0.28) -> tuple[tuple[float
 
     corners = chain.corner_flags
     if chain.is_closed:
-        # pts[0] == pts[-1]; split at corners if any, otherwise split at antipodal points so circles fit 2 arcs!
+        # pts[0] == pts[-1]; split at corners if any, otherwise split into 3 balanced spans for smooth A/Q/C arcs
         c_idx = [int(i) for i in np.flatnonzero(corners[:-1])]
         if not c_idx:
             m = n - 1
             if m <= 3:
-                return (float(pts[0, 0]), float(pts[0, 1])), [("L", float(pts[k, 0]), float(pts[k, 1])) for k in range(1, n)]
-            # Split closed smooth loop into 3 balanced spans so circles become 3 exact `A` arcs (each ~120 deg)
+                sp = (float(pts[0, 0]), float(pts[0, 1]))
+                return sp, _merge_collinear_lines(sp, [("L", float(pts[k, 0]), float(pts[k, 1])) for k in range(1, n)])
             s1 = max(1, m // 3)
             s2 = max(s1 + 1, (2 * m) // 3)
             cuts = [0, s1, s2, m]
             prims: list[Primitive] = []
             for a, b in zip(cuts[:-1], cuts[1:]):
                 prims.extend(_fit_smooth_segment(pts[a : b + 1], tol))
-            return (float(pts[0, 0]), float(pts[0, 1])), prims
+            sp = (float(pts[0, 0]), float(pts[0, 1]))
+            return sp, _merge_collinear_lines(sp, prims)
         else:
             # Rotate closed loop to start at the first corner
             s0 = c_idx[0]
@@ -286,10 +334,12 @@ def fit_shared_chain(chain: SharedChain, tol: float = 0.28) -> tuple[tuple[float
             prims = []
             for a, b in zip(cuts[:-1], cuts[1:]):
                 prims.extend(_fit_smooth_segment(pts_rot[a : b + 1], tol))
-            return (float(pts_rot[0, 0]), float(pts_rot[0, 1])), prims
+            sp = (float(pts_rot[0, 0]), float(pts_rot[0, 1]))
+            return sp, _merge_collinear_lines(sp, prims)
     else:
         cuts = [0] + [int(i) for i in np.flatnonzero(corners) if 0 < i < n - 1] + [n - 1]
         prims = []
         for a, b in zip(cuts[:-1], cuts[1:]):
             prims.extend(_fit_smooth_segment(pts[a : b + 1], tol))
-        return (float(pts[0, 0]), float(pts[0, 1])), prims
+        sp = (float(pts[0, 0]), float(pts[0, 1]))
+        return sp, _merge_collinear_lines(sp, prims)
