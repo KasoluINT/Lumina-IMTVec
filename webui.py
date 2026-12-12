@@ -192,15 +192,43 @@ def _save_jobs_locked() -> None:
 def _load_jobs() -> None:
     if not JOBS_FILE.is_file():
         return
+    dirty = False
     try:
         raw = json.loads(JOBS_FILE.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
-            for jid, rec in raw.items():
-                if isinstance(rec, dict) and (UP_DIR / f"{jid}.source").is_file():
-                    if rec.get("status") == "running":
-                        rec["status"] = "error"
-                        rec["error"] = "服务重启中断，请点击重算"
-                    jobs[jid] = rec
+            for raw_jid, rec in raw.items():
+                jid = str(raw_jid or "").strip()
+                if not jid or not isinstance(rec, dict):
+                    dirty = True
+                    continue
+                src_exists = _VALID_JOB_ID_RE.fullmatch(jid) is not None and (UP_DIR / f"{jid}.source").is_file()
+                svg_exists = _VALID_JOB_ID_RE.fullmatch(jid) is not None and (OUT_DIR / f"{jid}.svg").is_file()
+                if not src_exists:
+                    dirty = True
+                    continue
+                fname = str(rec.get("filename") or "").strip()
+                # Prune corrupted/legacy ghost entries (no filename AND no rendered SVG)
+                if not fname and not svg_exists:
+                    dirty = True
+                    continue
+                if rec.get("id") != jid:
+                    rec["id"] = jid
+                    dirty = True
+                if not fname:
+                    rec["filename"] = f"{jid}.png"
+                    dirty = True
+                status = str(rec.get("status") or "").strip()
+                if status in ("running", "queued"):
+                    rec["status"] = "error"
+                    rec["error"] = "服务重启中断，请点击重算或删除"
+                    dirty = True
+                elif status == "done" and not svg_exists:
+                    rec["status"] = "error"
+                    rec["error"] = "矢量输出已丢失，请点击重算或删除"
+                    dirty = True
+                jobs[jid] = rec
+            if dirty:
+                _save_jobs_locked()
     except Exception:
         pass
 
@@ -446,7 +474,7 @@ class StudioHandler(BaseHTTPRequestHandler):
 
         if path == "/api/jobs":
             with jobs_lock:
-                items = list(reversed(jobs.values()))
+                items = [{**rec, "id": str(rec.get("id") or jid)} for jid, rec in reversed(list(jobs.items()))]
             self._send_json(200, {"jobs": items})
             return
 
@@ -548,8 +576,42 @@ class StudioHandler(BaseHTTPRequestHandler):
 
         self._send_bytes(404, b"not found", "text/plain")
 
+    def _handle_delete_job(self, parsed) -> None:
+        qs = parse_qs(parsed.query)
+        jid = (qs.get("id") or [""])[0].strip()
+        if not jid:
+            self._send_json(400, {"error": "missing id"})
+            return
+        with jobs_lock:
+            existed = jid in jobs
+            if existed:
+                jobs.pop(jid, None)
+                _save_jobs_locked()
+        valid_fs_id = _VALID_JOB_ID_RE.fullmatch(jid) is not None
+        if not existed and not valid_fs_id:
+            self._send_json(400, {"error": "invalid id"})
+            return
+        if valid_fs_id:
+            for p in (
+                UP_DIR / f"{jid}.source",
+                OUT_DIR / f"{jid}.svg",
+                OUT_DIR / f"{jid}.png",
+                OUT_DIR / f"{jid}.thumb.jpg",
+            ):
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        self._send_json(200, {"ok": True, "id": jid})
+
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
+        if parsed.path == "/api/delete_job":
+            clen = int(self.headers.get("Content-Length") or "0")
+            if 0 < clen <= 4096:
+                _ = self.rfile.read(clen)
+            self._handle_delete_job(parsed)
+            return
         if parsed.path != "/api/vectorize":
             self._send_json(404, {"error": "unknown endpoint"})
             return
@@ -643,25 +705,10 @@ class StudioHandler(BaseHTTPRequestHandler):
         if parsed.path != "/api/job":
             self._send_json(404, {"error": "unknown endpoint"})
             return
-        qs = parse_qs(parsed.query)
-        jid = (qs.get("id") or [""])[0].strip()
-        if not _VALID_JOB_ID_RE.fullmatch(jid):
-            self._send_json(400, {"error": "invalid id"})
-            return
-        with jobs_lock:
-            jobs.pop(jid, None)
-            _save_jobs_locked()
-        for p in (
-            UP_DIR / f"{jid}.source",
-            OUT_DIR / f"{jid}.svg",
-            OUT_DIR / f"{jid}.png",
-            OUT_DIR / f"{jid}.thumb.jpg",
-        ):
-            try:
-                p.unlink(missing_ok=True)
-            except OSError:
-                pass
-        self._send_json(200, {"ok": True, "id": jid})
+        clen = int(self.headers.get("Content-Length") or "0")
+        if 0 < clen <= 4096:
+            _ = self.rfile.read(clen)
+        self._handle_delete_job(parsed)
 
 
 def main(argv: list[str] | None = None) -> int:
