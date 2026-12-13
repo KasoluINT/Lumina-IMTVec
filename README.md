@@ -1,8 +1,8 @@
-# Lumina-IMTVec · Subpixel-Vec (v3.1.1)
+# Lumina-IMTVec · Subpixel-Vec (v3.1.2)
 
-**Lumina-IMTVec v3.1.1**（下级工程：`Lumina-Subpixel-Vec`）是面向动漫插画、平涂立绘与 **Lumina Layer Studio（3D 多色浮雕/透光片）** 深度适配的**亚像素共享边界平面矢量化引擎**。
+**Lumina-IMTVec v3.1.2**（下级工程：`Lumina-Subpixel-Vec`）是面向动漫插画、平涂立绘与 **Lumina Layer Studio（3D 多色浮雕/透光片）** 深度适配的**亚像素共享边界平面矢量化引擎**。
 
-v3.1.1 基于 **V5 双阶段线条骨架神经网络 (`line_boundary_v5.onnx` + `line_refiner_v5_stage2.onnx`) + 轻量级自适应元参数 ONNX 预测器 (`meta_param_predictor.onnx`, `1.37 KB`) + Real-CUGAN 包浆修复预处理**，将抗珠串、细颈线缝合与最小线宽保护整合为**四档一致的统一通用线条管线**，新增可配置**最小区块合并 (`min_region_area`)**、**全档位严格色数上限 + `O(M²)` 增量堆调色板合并**，并全面重构为 **Apple HIG macOS 创意工作室 WebUI**，默认输出**纯平涂渐变分阶、顶层零 `<g>` 扁平共享边界 SVG**，兼顾浏览器无缝显示与 Lumina Studio 原生极速转换。
+v3.1.2 在 v3.1.1 的统一通用线条管线基础上，彻底修复**有损压缩/中小图场景下黑线与暗棕线在 T 型交点被亮红边吞并变红**、**低反差几何直角与直边过度圆弧化**，以及 **CUDA 默认 10-bit TF32 与 CPU/DirectML 23-bit FP32 推理漂移**三大问题（CUDA/DirectML/CPU 三端一致性 `51–60 dB`），基于 **V5 双阶段线条骨架神经网络 (`line_boundary_v5.onnx` + `line_refiner_v5_stage2.onnx`) + 轻量级自适应元参数 ONNX 预测器 (`meta_param_predictor.onnx`, `1.37 KB`) + Real-CUGAN 包浆修复预处理**，支持可配置**最小区块合并 (`min_region_area`)**、**全档位严格色数上限**与 **Apple HIG macOS 创意工作室 WebUI**，默认输出**纯平涂渐变分阶、顶层零 `<g>` 扁平共享边界 SVG**。
 
 ---
 

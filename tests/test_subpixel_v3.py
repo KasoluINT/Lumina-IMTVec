@@ -23,6 +23,7 @@ from core.perceptual_merge import (
     regularize_rim_bands_2x,
     smooth_label_boundaries_2x,
     stabilize_rim_chains_2x,
+    unify_same_stroke_colors_2x,
 )
 from core.preprocess import assess_patina_level
 from core.deblur_quant import absorb_small_regions_2x
@@ -209,6 +210,21 @@ def test_primitive_exact_reversal() -> None:
     assert abs(s_f[0] - s_f2[0]) < 1e-6 and abs(s_f[1] - s_f2[1]) < 1e-6
     assert len(p_f) == len(p_f2) >= 1
     assert p_f[0][0] == "A"
+
+    # Straight vertical edge with tiny 0.16px wobble must fit as single `L` (NOT giant `A` arc!)
+    ys_s = np.linspace(0.0, 22.0, 45)
+    xs_s = 10.0 + 0.15 * np.sin(np.linspace(0.0, np.pi, 45))
+    ch_l = SharedChain(2, np.stack([xs_s, ys_s], axis=1), 0, 1, False, np.zeros(45, dtype=bool))
+    _, p_l = fit_shared_chain(ch_l, tol=0.30)
+    assert [p[0] for p in p_l] == ["L"], f"Near-straight vertical edge must emit single L, got {p_l}"
+
+    # 2-leg 90-deg corner without explicit corner flag must still emit crisp `LL` (NOT rounded `A`/`Q`/`C`!)
+    leg1 = np.stack([np.linspace(0.0, 10.0, 12), np.zeros(12)], axis=1)
+    leg2 = np.stack([np.full(12, 10.0), np.linspace(1.0, 12.0, 12)], axis=1)
+    pts_ll = np.vstack([leg1, leg2])
+    ch_ll = SharedChain(3, pts_ll, 0, 1, False, np.zeros(len(pts_ll), dtype=bool))
+    _, p_ll = fit_shared_chain(ch_ll, tol=0.30)
+    assert [p[0] for p in p_ll] == ["L", "L"], f"Sharp 2-leg 90-deg corner must emit LL, got {p_ll}"
 
 
 def test_dual_track_cpp_and_pure_python_parity() -> None:
@@ -538,7 +554,66 @@ def test_anti_beading_sandwich_and_boundary_smoothing() -> None:
     pr_sk = np.zeros(pr.shape, dtype=bool)
     pr_out, _ = complete_stroke_and_rim_paths_2x(pr, 6, pr_clean, pr_bnd, pr_ic, pr_sk, max_passes=2)
     assert pr_out[14, 42] != pr_out[5, 20], "Bright cream pearl must NEVER transitively merge into dark brown rim!"
-    print("[TESTS PASS] upstream anti-beading (sandwich split + 4-connected smoothing + bleached-ink + pearl guard)")
+
+    # 3c. Vivid crimson red rim (`#b91610`, C~80) must NEVER swallow a dark warm-brown line (`#772e12`, C~42)
+    #     meeting at a T-junction between shared golden pillar fills inside `unify_same_stroke_colors_2x`!
+    rb = np.zeros((80, 90), dtype=np.int32)
+    rb[:, :45] = 1           # yellow left pillar strip
+    rb[:, 45:] = 2           # orange right pillar strip
+    rb[8:60, 44:46] = 3      # dark warm-brown vertical pillar line (#772e12, 104 subpx)
+    rb[60:64, 5:85] = 4      # bright crimson red bubble rim (#b91610, 320 subpx)
+    rb_cols = np.array([[0, 0, 0], [248, 203, 81], [225, 142, 42], [119, 46, 18], [185, 22, 16]], dtype=np.uint8)
+    rb_clean = rb_cols[rb]
+    rb_bnd = np.full(rb.shape, 0.85, dtype=np.float32)
+    rb_sk = (rb == 3) | (rb == 4)
+    rb_out, _ = unify_same_stroke_colors_2x(rb, 5, rb_clean, rb_bnd, rb_sk, rb_sk, max_stroke_de=18.0, max_hue_deg=22.0)
+    assert rb_out[30, 44] != rb_out[62, 44], "Vivid crimson rim must NEVER swallow dark brown pillar line!"
+
+    # 3d. Transitive T-junction + Phase-2 dark-ink monotonicity + interior inverse-PSF debleed guards:
+    #     A red arch wrapping a large cream shape (foreign flank!) touching an intermediate reddish bridge
+    #     and a dark brown/black pillar stroke (`#4c2012`) must NEVER turn the dark stroke crimson!
+    tj = np.zeros((100, 100), dtype=np.int32)
+    tj[:64, :45] = 1          # yellow pillar left fill
+    tj[:64, 45:] = 2          # orange pillar right fill
+    tj[68:, :] = 3            # large cream arch fill (foreign flank of red rim!)
+    tj[64:68, 4:96] = 4       # bright crimson arch rim (#cb010f) wrapping cream arch
+    tj[54:64, 44:46] = 5      # intermediate warm-reddish bridge (#a42a1b)
+    tj[14:54, 44:46] = 6      # dark brown-black vertical pillar line (#4c2012, L_ok ~ 0.30)
+    tj_cols = np.array(
+        [
+            [0, 0, 0],
+            [247, 188, 79],   # 1: yellow
+            [225, 145, 40],   # 2: orange
+            [254, 229, 167],  # 3: cream arch
+            [203, 1, 15],     # 4: bright crimson arch rim
+            [164, 42, 27],    # 5: reddish transition bridge
+            [76, 32, 18],     # 6: dark brown-black ink stroke
+        ],
+        dtype=np.uint8,
+    )
+    tj_clean = tj_cols[tj]
+    tj_bnd = np.full(tj.shape, 0.85, dtype=np.float32)
+    tj_sk = (tj == 4) | (tj == 5) | (tj == 6)
+    tj_u, tj_nu = unify_same_stroke_colors_2x(tj, 7, tj_clean, tj_bnd, tj_sk, tj_sk, max_stroke_de=18.0, max_hue_deg=22.0)
+    assert tj_u[30, 44] != tj_u[66, 44], "Transitive T-junction merge must NEVER swallow dark stroke into crimson arch!"
+    tj_c, tj_nc = complete_stroke_and_rim_paths_2x(
+        tj_u, tj_nu, tj_clean, tj_bnd, tj_sk.astype(np.float32), tj_sk, max_passes=3
+    )
+    assert tj_c[30, 44] != tj_c[66, 44], "Phase-2 rim completion must NEVER swallow dark ink stroke into bright crimson rim!"
+
+    # Interior warm terracotta/brown stroke (`#a23d1d`) without a solid dark background must stay natural warm brown
+    # (never over-debleeded to neon crimson G < 25 by `solve_inverse_psf_colors_2x`)!
+    from core.inverse_color import solve_inverse_psf_colors_2x
+
+    ib = np.zeros((60, 60), dtype=np.int32)
+    ib[:, :29] = 0            # yellow fill
+    ib[:, 31:] = 1            # orange fill
+    ib[:, 29:31] = 2          # interior warm-brown line (#a23d1d)
+    ib_cols = np.array([[247, 188, 79], [225, 145, 40], [162, 61, 29]], dtype=np.uint8)
+    ib_img = ib_cols[ib]
+    ib_solved = solve_inverse_psf_colors_2x(ib, 3, ib_img, ib_img, n_iters=5, debleed_scale=1.0)
+    assert int(ib_solved[2, 1]) >= 40, f"Interior warm-brown stroke must not be over-debleeded to neon red, got RGB={ib_solved[2].tolist()}"
+    print("[TESTS PASS] upstream anti-beading (sandwich + smoothing + bleached-ink + pearl + crimson-vs-brown + T-junction guard)")
 
 
 def test_stroke_integrity_smudges_colinear_and_min_width() -> None:

@@ -1798,7 +1798,7 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
           <div class="doc-title-row">
             <span class="brand-badge">Lumina-IMTVec</span>
             <h1 class="doc-title" id="docTitle">Subpixel-Vec Studio</h1>
-            <button type="button" class="ver-pill" id="verPill" title="点击检查 GitHub 最新版本">v3.1.1</button>
+            <button type="button" class="ver-pill" id="verPill" title="点击检查 GitHub 最新版本">v3.1.2</button>
           </div>
           <div class="doc-sub" id="docSub">纯平涂亚像素矢量重构 · Lumina Studio 原生适配</div>
         </div>
@@ -2290,7 +2290,7 @@ document.addEventListener('click', (e) => {
 
 // Server info + remote GitHub update check
 fetch('/api/info', { cache: 'no-store' }).then(r => r.json()).then(info => {
-  const vStr = 'v' + (info.release_version || '3.1.1');
+  const vStr = 'v' + (info.release_version || '3.1.2');
   $('verPill').dataset.baseVer = vStr;
   if (!$('verPill').textContent.includes('·')) $('verPill').textContent = vStr;
   const cpp = $('cppChip');
@@ -2328,7 +2328,7 @@ const IGNORED_VER_KEY = 'lumina_imtvec_ignored_ver';
 let updateRetryCount = 0;
 async function checkRemoteUpdate(manual = false) {
   const pill = $('verPill');
-  const baseVer = pill.dataset.baseVer || pill.textContent.split(' ')[0] || 'v3.1.1';
+  const baseVer = pill.dataset.baseVer || pill.textContent.split(' ')[0] || 'v3.1.2';
   pill.dataset.baseVer = baseVer;
   if (manual) pill.textContent = `${baseVer} · 检查中...`;
   try {

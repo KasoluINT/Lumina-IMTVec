@@ -221,24 +221,37 @@ def _get_ort_session(onnx_path: Path):
     if hasattr(ort, "disable_telemetry_events"):
         ort.disable_telemetry_events()
 
-    key = str(onnx_path.resolve())
+    force_cpu = os.environ.get("LUMINA_FORCE_CPU", "").strip() in ("1", "true", "yes")
+    resolved = str(onnx_path.resolve())
+    key = f"{resolved}|cpu={int(force_cpu)}"
     if key not in _ORT_CACHE:
         so = ort.SessionOptions()
         so.enable_mem_pattern = False
         so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        force_cpu = os.environ.get("LUMINA_FORCE_CPU", "").strip() in ("1", "true", "yes")
         avail = ort.get_available_providers()
         providers = []
         if not force_cpu:
             if "CUDAExecutionProvider" in avail:
                 providers.append((
                     "CUDAExecutionProvider",
-                    {"gpu_mem_limit": str(6144 * 1024 * 1024), "arena_extend_strategy": "kSameAsRequested"},
+                    {
+                        "gpu_mem_limit": str(6144 * 1024 * 1024),
+                        "arena_extend_strategy": "kSameAsRequested",
+                        "use_tf32": 0,
+                    },
                 ))
             elif "DmlExecutionProvider" in avail:
                 providers.append("DmlExecutionProvider")
         providers.append("CPUExecutionProvider")
-        _ORT_CACHE[key] = ort.InferenceSession(key, sess_options=so, providers=providers)
+        try:
+            _ORT_CACHE[key] = ort.InferenceSession(resolved, sess_options=so, providers=providers)
+        except Exception:
+            # Fallback if an older CUDA EP build does not accept `use_tf32`
+            fallback_provs = [
+                (p[0], {k: v for k, v in p[1].items() if k != "use_tf32"}) if isinstance(p, tuple) else p
+                for p in providers
+            ]
+            _ORT_CACHE[key] = ort.InferenceSession(resolved, sess_options=so, providers=fallback_provs)
     return _ORT_CACHE[key]
 
 

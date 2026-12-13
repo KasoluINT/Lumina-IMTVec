@@ -1,5 +1,21 @@
 # Changelog
 
+## [3.1.2] - 2026-12-13 — Fix Black/Brown Line Red-Bleed Hijacking, Straight-Line & 90° Corner Fitting, and CUDA/CPU FP32 Parity
+- **Fix Black & Dark-Brown Lines Turning Bright Red (`core/perceptual_merge.py`, `core/inverse_color.py`)**:
+  - Adds a symmetric T-junction foreign-flank barrier plus unified root-level color/chroma/OKLab-hue guards in `unify_same_stroke_colors_2x`, stopping vivid crimson rims wrapping a foreign shape from swallowing perpendicular structural lines (including transitive Union-Find merges).
+  - Protects dark ink and warm-brown strokes inside `_debleed_face_oklab` and `complete_stroke_and_rim_paths_2x` Phase 2 with optical-bleed lightness monotonicity (bleeding from brighter flanking fills can never darken a vivid red rim into a dark line) and T-junction foreign-flank checks, eliminating bright red outlines on dark pearl rims and pillar strokes under both clean and compressed inputs.
+  - Restricts `solve_inverse_psf_colors_2x` top-40% core-anchor shifting to outer dark-background rims and guards interior warm-brown/terracotta lines from being over-debleeded into neon crimson.
+- **Straight-Line Fitting Priority & 90° Geometric Corner Preservation (`core/planar_graph.py`, `core/primitive_fit.py`, `core/subpixel_accel_cpp.cpp`, `core/_subpixel_accel_cpp.dll`)**:
+  - Adds a large-scale geometric corner pre-check (`k1=5 & k2=9`) before soft-gradient smoothing so low-contrast rectangular tiles keep crisp 90° vertices instead of rounding into pillow ovals.
+  - Runs hard-chain corner detection on gently pre-smoothed chains before full fairing, pins crisp short-leg `>= 77°` corners, and protects sharp `k1 & k2` corners from `k3=13` S-step erasure.
+  - Makes straight-line fitting (`L` / two-leg `L+L` sharp corner split) scale-aware at all recursion depths and raises `_try_fit_arc` minimum sweep angle to `0.18 rad (~10.3°)` with `R <= 800`, doubling crisp `L` segments while eliminating giant near-flat circular arcs and shrinking SVG size by ~11% (with 100% parity in the rebuilt portable baseline x86-64 C++17 DLL).
+- **Exact CUDA / DirectML / CPU FP32 Numerical Parity (`core/line_net.py`, `core/preprocess.py`)**:
+  - Explicitly disables default 10-bit `TF32` on `CUDAExecutionProvider` (`use_tf32=0`, with graceful fallback on older CUDA EP builds) and keys the V5 ONNX session cache by `LUMINA_FORCE_CPU`, eliminating `267×–325×` TF32 drift on Real-CUGAN and V5 CNN inference (improving compressed-image CUDA-vs-CPU full-render parity from `29.44 dB` to `51.26 dB`, and DirectML-vs-CPU parity to `59.84 dB`).
+- **Regression Tests (`tests/test_subpixel_v3.py`)**:
+  - Adds unit tests for transitive T-junction crimson-vs-brown protection, Phase-2 dark-ink monotonicity, interior warm-brown inverse-PSF protection, and `L`/`L+L` straight-line fitting — verified across C++17+CUDA, C++17+CPU, and pure-Python+CPU modes.
+
+---
+
 ## [3.1.1] - 2026-12-13 — Unified Stroke Integrity, Configurable `min_region_area`, Strict Color Cap & Apple HIG Studio WebUI
 - **Unified Stroke Integrity & Four-Tier Line Consistency (`core/stroke_integrity.py`, `core/perceptual_merge.py`, `core/deblur_quant.py`, `core/inverse_color.py`)**:
   - Consolidates all line-protection and de-beading capabilities into one universal pipeline shared identically across all 4 tiers (`低 56c / 中 88c / 高 128c / 极致 224c`); switching tiers now adjusts fill/gradient stratification without weakening thin strokes or hairlines.

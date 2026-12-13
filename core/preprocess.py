@@ -298,10 +298,15 @@ def _get_ort_session(onnx_path: Path, *, force_cpu: bool = False):
         if use_cpu:
             provs = ["CPUExecutionProvider"]
         else:
-            provs = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider") if p in avail]
-            if not provs:
-                provs = ["CPUExecutionProvider"]
-        sess = ort.InferenceSession(str(onnx_path.resolve()), sess_options=so, providers=provs)
+            provs = []
+            if "CUDAExecutionProvider" in avail:
+                provs.append(("CUDAExecutionProvider", {"use_tf32": 0}))
+            provs.append("CPUExecutionProvider")
+        try:
+            sess = ort.InferenceSession(str(onnx_path.resolve()), sess_options=so, providers=provs)
+        except Exception:
+            fallback_provs = [p[0] if isinstance(p, tuple) else p for p in provs]
+            sess = ort.InferenceSession(str(onnx_path.resolve()), sess_options=so, providers=fallback_provs)
         _SESS_CACHE[key] = sess
         return sess
 

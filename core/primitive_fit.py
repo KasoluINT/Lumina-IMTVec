@@ -118,7 +118,7 @@ def _try_fit_arc(pts: np.ndarray, tol: float) -> tuple[bool, Primitive | None]:
     half_L2 = 0.25 * L * L
     d_c = float(np.sum(alpha * (rho2 - half_L2))) / denom
     R = float(math.hypot(0.5 * L, d_c))
-    if R < 1.0 or R > 1500.0:
+    if R < 1.0 or R > 800.0:
         return False, None
 
     ox = float(mid[0] + d_c * ux)
@@ -129,12 +129,12 @@ def _try_fit_arc(pts: np.ndarray, tol: float) -> tuple[bool, Primitive | None]:
     if float(np.max(rad_err)) > tol:
         return False, None
 
-    # Check monotonic sweep angle (no inflection, total angle <= 165 deg so large_arc == 0)
+    # Check monotonic sweep angle (no inflection, reject nearly-flat giant arcs < 10.3 deg, total angle <= 165 deg)
     ang = np.arctan2(pts[:, 1] - oy, pts[:, 0] - ox)
     da = np.diff(ang)
     da = np.arctan2(np.sin(da), np.cos(da))
     tot_a = float(np.sum(da))
-    if abs(tot_a) < 0.08 or abs(tot_a) > 2.88:
+    if abs(tot_a) < 0.18 or abs(tot_a) > 2.88:
         return False, None
     sgn = 1.0 if tot_a > 0.0 else -1.0
     if float(np.min(da * sgn)) < -0.18:
@@ -264,15 +264,38 @@ def _fit_smooth_segment(pts: np.ndarray, tol: float, depth: int = 0) -> list[Pri
         return [("L", float(pts[1, 0]), float(pts[1, 1]))]
 
     chord_len = float(math.hypot(pts[-1, 0] - pts[0, 0], pts[-1, 1] - pts[0, 1]))
+    # Scale-aware straightness tolerance at ALL depths: long/medium straight edges fit cleanly as `L`
+    # instead of being forced into unnecessary `A`/`Q`/`C` curves, while genuinely curved circle sub-arcs
+    # (high sagitta/chord ratio) still bypass `L` and fit compact `A`/`Q`/`C` curves.
     if depth == 0:
-        line_tol = min(tol, max(0.075, min(tol, 0.025 * chord_len)))
+        line_tol = min(tol, max(0.14, 0.045 * chord_len))
     else:
-        # Parent span already failed L/A/Q/C -> this is a curved contour; only emit L if virtually flat
-        line_tol = min(0.055, 0.20 * tol)
+        line_tol = min(tol, max(0.11, 0.035 * chord_len))
 
-    ok_l, me_l, _ = _try_fit_line(pts, line_tol)
+    ok_l, me_l, wi_l = _try_fit_line(pts, line_tol)
     if ok_l:
         return [("L", float(pts[-1, 0]), float(pts[-1, 1]))]
+
+    # Sharp 2-leg piecewise-linear corner (`L + L`) check BEFORE higher-order curves:
+    # if splitting at the worst line deviation yields TWO dead-straight legs (`<= 0.42 * tol`) meeting at
+    # a crisp turn (`>= 37 deg`), emit two crisp `L` segments instead of rounding the corner with `A`/`Q`/`C`.
+    if n >= 7 and 2 <= wi_l <= n - 3:
+        v1 = pts[wi_l] - pts[0]
+        v2 = pts[-1] - pts[wi_l]
+        l1 = float(math.hypot(v1[0], v1[1]))
+        l2 = float(math.hypot(v2[0], v2[1]))
+        if l1 >= 1.5 and l2 >= 1.5:
+            cos_t = float(v1[0] * v2[0] + v1[1] * v2[1]) / (l1 * l2)
+            if cos_t <= 0.80:
+                sub_lt = 0.42 * tol
+                ok_1, _, _ = _try_fit_line(pts[: wi_l + 1], sub_lt)
+                if ok_1:
+                    ok_2, _, _ = _try_fit_line(pts[wi_l:], sub_lt)
+                    if ok_2:
+                        return [
+                            ("L", float(pts[wi_l, 0]), float(pts[wi_l, 1])),
+                            ("L", float(pts[-1, 0]), float(pts[-1, 1])),
+                        ]
 
     ok_a, prim_a = _try_fit_arc(pts, tol)
     if ok_a and prim_a is not None:

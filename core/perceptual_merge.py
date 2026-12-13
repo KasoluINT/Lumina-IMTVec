@@ -1424,6 +1424,9 @@ def unify_same_stroke_colors_2x(
         mean_lab = rgb_to_mesopic_cielab(mean_rgb, y_flare=y_flare, y_mesopic=y_mesopic).astype(np.float64)
         mean_C = np.hypot(mean_lab[:, 1], mean_lab[:, 2])
         mean_H = np.degrees(np.arctan2(mean_lab[:, 2], mean_lab[:, 1])) % 360.0
+        mean_ok = srgb_to_oklab(np.clip(np.rint(mean_rgb), 0, 255).astype(np.uint8)[:, None, :]).reshape(cur_n, 3).astype(np.float64)
+        mean_okC = np.hypot(mean_ok[:, 1], mean_ok[:, 2])
+        mean_okH = np.degrees(np.arctan2(mean_ok[:, 2], mean_ok[:, 1])) % 360.0
 
         adj: list[dict[int, int]] = [{} for _ in range(cur_n)]
         for u, v, w_uv in zip(ea.tolist(), eb.tolist(), w_arr.tolist()):
@@ -1436,6 +1439,66 @@ def unify_same_stroke_colors_2x(
         if len(idxs) == 0:
             break
 
+        def _strokes_color_ok(
+            lu_m: np.ndarray, lv_m: np.ndarray,
+            cu: float, cv: float, hu: float, hv: float,
+            oku: np.ndarray, okv: np.ndarray,
+            okcu: float, okcv: float, okhu: float, okhv: float,
+            rgbu: np.ndarray, rgbv: np.ndarray,
+            w_rat: float, cov_val: float,
+        ) -> tuple[bool, float]:
+            min_c = min(cu, cv)
+            max_c = max(cu, cv)
+            dh = abs(hu - hv)
+            if dh > 180.0:
+                dh = 360.0 - dh
+            # Guard 1: Mesopic chroma contrast — vivid crimson rim (C~42..58) must never swallow muted brown/black line (C~9..24)
+            if max_c >= 36.0 and (max_c - min_c) > 15.0 and (min_c / max(max_c, 1e-6)) < 0.66:
+                return False, 0.0
+            # Guard 2: Dark low-chroma ink stroke vs brighter vivid colored rim
+            lu_ok, lv_ok = float(oku[0]), float(okv[0])
+            min_okl, max_okl = min(lu_ok, lv_ok), max(lu_ok, lv_ok)
+            min_okc, max_okc = min(okcu, okcv), max(okcu, okcv)
+            if min_okl < 0.42 and (max_okl - min_okl) > 0.085 and max_okc >= 0.125 and min_okc < 0.82 * max_okc:
+                return False, 0.0
+            # Guard 3: Vivid crimson/red (`a > 1.35*b, G <= 0.32*R`) vs warm brown/ochre/dark ink (`a <= 1.22*b` or `G >= 0.36*R`)
+            def _is_vivid_red(ok_v: np.ndarray, rgb_v: np.ndarray) -> bool:
+                return (
+                    float(ok_v[1]) >= 0.125
+                    and float(ok_v[1]) > 1.35 * max(float(ok_v[2]), 0.0)
+                    and float(rgb_v[0]) >= 145.0
+                    and float(rgb_v[1]) <= max(52.0, 0.32 * float(rgb_v[0]))
+                )
+            def _is_warm_brown_or_dark(ok_v: np.ndarray, rgb_v: np.ndarray) -> bool:
+                return (
+                    float(ok_v[0]) < 0.40
+                    or (float(ok_v[2]) > 0.035 and float(ok_v[1]) <= 1.22 * float(ok_v[2]))
+                    or (float(rgb_v[0]) > 40.0 and float(rgb_v[1]) >= 0.36 * float(rgb_v[0]))
+                )
+            if (_is_vivid_red(oku, rgbu) and _is_warm_brown_or_dark(okv, rgbv)) or (
+                _is_vivid_red(okv, rgbv) and _is_warm_brown_or_dark(oku, rgbu)
+            ):
+                return False, 0.0
+            # Guard 4: Perceptually uniform OKLab hue angle guard (blocks CIELAB red-orange compression)
+            if min_okc >= 0.055:
+                ok_dh = abs(okhu - okhv)
+                if ok_dh > 180.0:
+                    ok_dh = 360.0 - ok_dh
+                ok_lim = min(14.0, h_thr)
+                if max_okc >= 0.125 and (abs(lu_ok - lv_ok) > 0.06 or max_okc > 1.25 * max(min_okc, 1e-6)):
+                    ok_lim = min(ok_lim, 10.5)
+                if ok_dh > ok_lim:
+                    return False, 0.0
+            if min_c >= 12.0:
+                if dh > h_thr:
+                    return False, 0.0
+                if w_rat > 0.28 and dh > (22.0 if cov_val >= 0.95 else 16.0):
+                    return False, 0.0
+                eff_thr = thr
+            else:
+                eff_thr = thr * 0.82
+            return True, eff_thr
+
         pairs: list[tuple[float, int, int]] = []
         for ei in idxs.tolist():
             u, v = int(ea[ei]), int(eb[ei])
@@ -1446,14 +1509,35 @@ def unify_same_stroke_colors_2x(
                 continue
 
             rem_pv = max(int(perim_arr[v]) - w_uv, 1)
+            rem_pu = max(int(perim_arr[u]) - w_uv, 1)
             w_ratio = w_uv / max(float(perim_arr[v]), 4.0)
             adj_u = adj[u]
+            adj_v = adj[v]
             shared_w = 0
-            for nb, w_vn in adj[v].items():
+            for nb, w_vn in adj_v.items():
                 if nb != u and nb in adj_u:
                     shared_w += w_vn
             cov_v = shared_w / rem_pv
             if cov_v < min_cov:
+                continue
+
+            # Symmetric T-junction foreign-flank guard: if anchor `u` predominantly wraps a large foreign fill
+            # (e.g. a bright red rim wrapping a cream arch >= 30% of `u`'s perimeter) that `v` barely touches (< 8%),
+            # then `u` and `v` meet at a perpendicular T-junction rather than continuing the same stroke!
+            shared_u_fill_w = 0
+            foreign_u_fill_w = 0
+            max_foreign_u = 0
+            for nb, w_un in adj_u.items():
+                if nb == v or is_core_stroke[nb]:
+                    continue
+                w_vn = adj_v.get(nb, 0)
+                if w_vn >= max(4, int(0.08 * rem_pv)):
+                    shared_u_fill_w += w_un
+                else:
+                    foreign_u_fill_w += w_un
+                    if w_un > max_foreign_u:
+                        max_foreign_u = w_un
+            if max_foreign_u >= int(0.30 * rem_pu) and foreign_u_fill_w > 1.5 * max(shared_u_fill_w, 1):
                 continue
 
             if w_ratio > 0.28 and not (cov_v >= 0.80 and w_ratio <= 0.48):
@@ -1463,18 +1547,16 @@ def unify_same_stroke_colors_2x(
             if w_ratio >= 0.24 and circ_inv_v < 1.65:
                 continue
 
-            min_c = min(float(mean_C[u]), float(mean_C[v]))
-            dh = abs(float(mean_H[u]) - float(mean_H[v]))
-            if dh > 180.0:
-                dh = 360.0 - dh
-            if min_c >= 12.0:
-                if dh > h_thr:
-                    continue
-                if w_ratio > 0.28 and dh > (22.0 if cov_v >= 0.95 else 16.0):
-                    continue
-                eff_thr = thr
-            else:
-                eff_thr = thr * 0.82
+            ok_pair, eff_thr = _strokes_color_ok(
+                mean_lab[u], mean_lab[v],
+                float(mean_C[u]), float(mean_C[v]), float(mean_H[u]), float(mean_H[v]),
+                mean_ok[u], mean_ok[v],
+                float(mean_okC[u]), float(mean_okC[v]), float(mean_okH[u]), float(mean_okH[v]),
+                mean_rgb[u], mean_rgb[v],
+                w_ratio, cov_v,
+            )
+            if not ok_pair:
+                continue
 
             de = ciede2000_scalar(*mean_lab[u], *mean_lab[v])
             if de <= eff_thr:
@@ -1489,6 +1571,10 @@ def unify_same_stroke_colors_2x(
         seed_lab = [mean_lab[i] for i in range(cur_n)]
         seed_C = mean_C.tolist()
         seed_H = mean_H.tolist()
+        seed_ok = [mean_ok[i] for i in range(cur_n)]
+        seed_okC = mean_okC.tolist()
+        seed_okH = mean_okH.tolist()
+        seed_rgb = [mean_rgb[i] for i in range(cur_n)]
 
         def _find(x: int) -> int:
             while parent[x] != x:
@@ -1503,16 +1589,16 @@ def unify_same_stroke_colors_2x(
                 continue
             if comp_a[ru] < comp_a[rv]:
                 ru, rv = rv, ru
-            min_cs = min(seed_C[ru], seed_C[rv])
-            if min_cs >= 12.0:
-                dhs = abs(seed_H[ru] - seed_H[rv])
-                if dhs > 180.0:
-                    dhs = 360.0 - dhs
-                if dhs > h_thr:
-                    continue
-                lim_de = thr
-            else:
-                lim_de = thr * 0.82
+            ok_root, lim_de = _strokes_color_ok(
+                seed_lab[ru], seed_lab[rv],
+                seed_C[ru], seed_C[rv], seed_H[ru], seed_H[rv],
+                seed_ok[ru], seed_ok[rv],
+                seed_okC[ru], seed_okC[rv], seed_okH[ru], seed_okH[rv],
+                seed_rgb[ru], seed_rgb[rv],
+                0.0, 1.0,
+            )
+            if not ok_root:
+                continue
             if ciede2000_scalar(*seed_lab[ru], *seed_lab[rv]) > lim_de:
                 continue
             parent[rv] = ru
@@ -2709,23 +2795,36 @@ def _debleed_face_oklab(
     if viv_gate <= 1e-4:
         return L_o, a_o, b_o
 
-    beta_ab = viv_gate * min(0.52, 0.64 / (max(rm, 0.35) + 0.58))
+    C_o = math.hypot(a_o, b_o)
+    f_L = float(np.sum(ws * flank_oklabs[:, 0]))
+    # Protect genuine dark ink strokes (`L_o < 0.42, C_o < 0.095` flanked by brighter fills) so subtracting
+    # orange/yellow flank chroma never hallucinates a fake complementary crimson/magenta rim!
+    if L_o < 0.42 and C_o < 0.095 and f_L > L_o + 0.22:
+        return L_o, a_o, b_o
+    dark_damp = float(np.clip((L_o - 0.36) / 0.12, 0.0, 1.0)) if (C_o < 0.105 and f_L > L_o + 0.18) else 1.0
+    if dark_damp <= 1e-4:
+        return L_o, a_o, b_o
+
+    beta_ab = viv_gate * dark_damp * min(0.52, 0.64 / (max(rm, 0.35) + 0.58))
     f_a = float(np.sum(ws * flank_oklabs[:, 1]))
     f_b = float(np.sum(ws * flank_oklabs[:, 2]))
     alpha_ab = max(0.40, 1.0 - beta_ab)
     a_u = (a_o - beta_ab * f_a) / alpha_ab
     b_u = (b_o - beta_ab * f_b) / alpha_ab
+    # Prevent warm dark-brown/ochre strokes (`b_o > 0.025, a_o <= 1.25 * b_o`) from flipping sign to magenta (`b_u < 0`)
+    if b_o > 0.025 and a_o <= 1.25 * b_o and b_u < 0.35 * b_o:
+        b_u = 0.35 * b_o
 
-    C_o = math.hypot(a_o, b_o)
     C_u = math.hypot(a_u, b_u)
     max_C = min(0.27, max(C_o * 2.5, C_o + 0.115))
+    if L_o < 0.44:
+        max_C = min(max_C, max(C_o * 1.45, C_o + 0.035))
     if C_u > max_C and C_u > 1e-6:
         scale = max_C / C_u
         a_u *= scale
         b_u *= scale
 
-    beta_L = viv_gate * min(0.14, 0.16 / (max(rm, 0.35) + 0.80))
-    f_L = float(np.sum(ws * flank_oklabs[:, 0]))
+    beta_L = viv_gate * dark_damp * min(0.14, 0.16 / (max(rm, 0.35) + 0.80))
     L_u = float(np.clip((L_o - beta_L * f_L) / (1.0 - beta_L), 0.02, 0.995))
     return L_u, a_u, b_u
 
@@ -3059,6 +3158,7 @@ def complete_stroke_and_rim_paths_2x(
                     continue
 
                 rem_pv = max(int(perim_arr[v]) - w_uv, 1)
+                rem_pu = max(int(perim_arr[u]) - w_uv, 1)
                 shared_flanks: list[int] = []
                 shared_w = 0
                 for nb, w_vn in adj_map[v].items():
@@ -3069,16 +3169,56 @@ def complete_stroke_and_rim_paths_2x(
                 if cov_v < 0.54 or not shared_flanks:
                     continue
 
+                # Symmetric T-junction foreign-flank guard: never swallow a perpendicular structural stroke
+                # into a rim `u` that predominantly wraps a different large fill (`>= 30%` of `u`'s perimeter,
+                # `< 8%` of `v`'s perimeter)!
+                sh_u_fw = 0
+                for_u_fw = 0
+                max_for_u = 0
+                for nb, w_un in adj_map[u].items():
+                    if nb == v or is_rim[nb]:
+                        continue
+                    w_vn = adj_map[v].get(nb, 0)
+                    if w_vn >= max(4, int(0.08 * rem_pv)):
+                        sh_u_fw += w_un
+                    else:
+                        for_u_fw += w_un
+                        if w_un > max_for_u:
+                            max_for_u = w_un
+                if max_for_u >= int(0.30 * rem_pu) and for_u_fw > 1.5 * max(sh_u_fw, 1):
+                    continue
+
                 au_ok, bu_ok = float(debleed_ok[u, 1]), float(debleed_ok[u, 2])
                 lu_ok = float(debleed_ok[u, 0])
+                lu_obs = float(oklabs[u, 0])
+                cu_obs = float(ok_C[u])
                 av_obs, bv_obs = float(oklabs[v, 1]), float(oklabs[v, 2])
                 lv_obs = float(oklabs[v, 0])
+                cv_obs = float(ok_C[v])
                 av_deb, bv_deb = float(debleed_ok[v, 1]), float(debleed_ok[v, 2])
+
+                # Physical optical-bleed monotonicity & dark-ink protection:
+                # 1. A dark low-chroma ink stroke (`lv_obs < 0.40, cv_obs < 0.095`) must NEVER be swallowed into a
+                #    brighter vivid colored rim (`lu_obs >= 0.43, cu_obs >= 0.125`)!
+                if lv_obs < 0.40 and cv_obs < 0.095 and lu_obs >= 0.43 and cu_obs >= 0.125:
+                    continue
+                # 2. Optical/4:2:0 bleeding from brighter flanking fills (`min(L_F) > lu_obs + 0.04`) can ONLY
+                #    lighten `u` (`lv_obs >= lu_obs`), NEVER darken a vivid rim by `> 0.075` while dropping chroma!
+                min_sh_L = min(float(oklabs[fv, 0]) for fv in shared_flanks)
+                if lv_obs < lu_obs - 0.075 and cv_obs < 0.80 * max(cu_obs, 1e-6) and min_sh_L > lu_obs + 0.04:
+                    continue
+                # 3. Guard vivid crimson/red rims from swallowing warm dark-brown structural lines
+                if (
+                    float(oklabs[u, 1]) >= 0.125
+                    and float(oklabs[u, 1]) > 1.35 * max(float(oklabs[u, 2]), 0.0)
+                    and (lv_obs < 0.41 or (bv_obs > 0.035 and av_obs <= 1.22 * bv_obs))
+                ):
+                    continue
 
                 # Check 1: Direct de-bleeded chroma proximity (`v` unmixed right onto `u`!)
                 d_deb = math.hypot(av_deb - au_ok, bv_deb - bu_ok)
                 dL_deb = abs(float(debleed_ok[v, 0]) - lu_ok)
-                cone_ok = (d_deb <= 0.052 and dL_deb <= 0.19)
+                cone_ok = (d_deb <= 0.052 and dL_deb <= 0.15)
                 best_perp = d_deb
 
                 # Check 2: Observed `v` sits inside convex `4:2:0` crosstalk segment `[debleed(u), F_flank]` (including flank mean!)
@@ -3154,6 +3294,19 @@ def complete_stroke_and_rim_paths_2x(
                 continue
             # Prevent transitive lightness or chroma drift between distinct-color anchors
             if areas[rv] >= 36 and abs(float(oklabs[ru, 0]) - float(oklabs[rv, 0])) > 0.22:
+                continue
+            if (
+                float(oklabs[rv, 0]) < 0.40
+                and float(ok_C[rv]) < 0.095
+                and float(oklabs[ru, 0]) >= 0.43
+                and float(ok_C[ru]) >= 0.125
+            ):
+                continue
+            if (
+                float(oklabs[ru, 1]) >= 0.125
+                and float(oklabs[ru, 1]) > 1.35 * max(float(oklabs[ru, 2]), 0.0)
+                and (float(oklabs[rv, 0]) < 0.41 or (float(oklabs[rv, 2]) > 0.035 and float(oklabs[rv, 1]) <= 1.22 * float(oklabs[rv, 2])))
+            ):
                 continue
             if math.hypot(anchor_ok[ru, 1] - anchor_ok[rv, 1], anchor_ok[ru, 2] - anchor_ok[rv, 2]) > 0.095:
                 if areas[rv] >= 100 and float(r_m[rv]) >= 1.35:

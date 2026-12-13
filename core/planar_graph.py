@@ -351,13 +351,15 @@ def _detect_corners_on_smoothed_2x(
                 has_k2 = (idxs >= k2) & (idxs < m - k2)
                 has_k3 = (idxs >= k3) & (idxs < m - k3)
 
-            # Short-leg / near-endpoint micro-bends (`< 4.5 px` leg): ONLY pin if V5 CNN explicitly confirms a corner!
+            # Short-leg / near-endpoint corners (`2.5..4.5 px` leg): pin strong crisp geometric corners (`>= 77 deg`,
+            # `cos < 0.22`) automatically, and moderate corners when V5 CNN confirms!
             short_leg = cand & (~has_k2)
             if np.any(short_leg):
-                keep[short_leg] = (v4_c[short_leg] >= 0.46) & (cos_ang[short_leg] < 0.45)
+                keep[short_leg] = (cos_ang[short_leg] < 0.22) | ((v4_c[short_leg] >= 0.46) & (cos_ang[short_leg] < 0.45))
 
-            # Large-scale legs (`>= 4.5 px` on both sides): require persistence at k2=9 (and k3=13 when available)
+            # Large-scale legs (`>= 4.5 px` on both sides): require persistence at k2=9 (and k3=13 unless already razor-sharp at k1 & k2)
             long_leg = cand & has_k2
+            sharp_k2 = np.zeros(len(idxs), dtype=bool)
             if np.any(long_leg):
                 li = idxs[long_leg]
                 if is_closed:
@@ -371,8 +373,9 @@ def _detect_corners_on_smoothed_2x(
                 )
                 ok2 = (cos2 < 0.66) | ((cos2 < 0.80) & (v4_c[long_leg] >= 0.45)) | ((cos_ang[long_leg] < -0.35) & (v4_c[long_leg] >= 0.48))
                 keep[long_leg] = ok2
+                sharp_k2[long_leg] = (cos_ang[long_leg] < 0.25) & (cos2 < 0.35)
 
-            vlong = keep & has_k3
+            vlong = keep & has_k3 & (~sharp_k2)
             if np.any(vlong):
                 vi = idxs[vlong]
                 if is_closed:
@@ -927,6 +930,30 @@ def extract_subpixel_planar_graph(
                 max_c = float(np.max(cor_2x[iy_b, ix_b]))
                 if mean_b < 0.26 or (mean_b < 0.42 and max_c < 0.25):
                     is_soft = True
+                    # Never treat low-contrast architectural/geometric rectangles (e.g. dark green stone tiles
+                    # with sharp 90-deg corners persisting at k1=5 & k2=9!) as corner-free soft gradient bands.
+                    m_chk = (len(pts_2x) - 1) if is_closed else len(pts_2x)
+                    if m_chk >= 19:
+                        pts_chk = _taubin_pass_2x(pts_2x, pts_2x, is_closed, base_pin, n_taubin=4, max_disp_2x=0.80)
+                        ring_c = pts_chk[:m_chk]
+                        if is_closed:
+                            c1_v1 = ring_c - np.roll(ring_c, 5, axis=0)
+                            c1_v2 = np.roll(ring_c, -5, axis=0) - ring_c
+                            c2_v1 = ring_c - np.roll(ring_c, 9, axis=0)
+                            c2_v2 = np.roll(ring_c, -9, axis=0) - ring_c
+                        else:
+                            c1_v1 = ring_c[9 : m_chk - 9] - ring_c[4 : m_chk - 14]
+                            c1_v2 = ring_c[14 : m_chk - 4] - ring_c[9 : m_chk - 9]
+                            c2_v1 = ring_c[9 : m_chk - 9] - ring_c[0 : m_chk - 18]
+                            c2_v2 = ring_c[18 : m_chk] - ring_c[9 : m_chk - 9]
+                        cos_c1 = (c1_v1[:, 0] * c1_v2[:, 0] + c1_v1[:, 1] * c1_v2[:, 1]) / np.maximum(
+                            np.hypot(c1_v1[:, 0], c1_v1[:, 1]) * np.hypot(c1_v2[:, 0], c1_v2[:, 1]), 1e-6
+                        )
+                        cos_c2 = (c2_v1[:, 0] * c2_v2[:, 0] + c2_v1[:, 1] * c2_v2[:, 1]) / np.maximum(
+                            np.hypot(c2_v1[:, 0], c2_v1[:, 1]) * np.hypot(c2_v2[:, 0], c2_v2[:, 1]), 1e-6
+                        )
+                        if bool(np.any((cos_c1 < 0.35) & (cos_c2 < 0.45))):
+                            is_soft = False
 
         if is_soft:
             # Soft gradient/shading iso-contour: NO false C0 corners, NO noisy pixel pull, silky multi-scale fairing!
@@ -942,25 +969,20 @@ def extract_subpixel_planar_graph(
                 pts_smooth, pts_2x, is_closed, pinned, np.zeros(len(pts_2x), dtype=bool), n_iters=14, max_disp_2x=3.4,
             )
         else:
-            # Hard linework / real edge: multi-scale pre-fair -> scale-aware corners -> 50% iso-pull -> post-fair -> micro-spike smooth
+            # Hard linework / real edge: gentle pre-smooth ONLY for sharp corner detection -> full pinned fairing!
             n_pre = max(12, n_taubin + 4) if min_r > 1.0 else max(8, n_taubin)
             n_med_pre = 10 if min_r >= 1.0 or fine_rim else 0
             n_post = 8 if min_r > 1.0 else 6
             n_med_post = 6 if min_r >= 1.0 or fine_rim else 0
 
-            pts_pre = _taubin_pass_2x(pts_2x, pts_2x, is_closed, base_pin, n_taubin=n_pre, max_disp_2x=c_disp)
-            if n_med_pre > 0:
-                pts_pre = _taubin_multiscale_2x(pts_pre, pts_2x, is_closed, base_pin, n_med=n_med_pre, max_step=3, max_disp_2x=c_disp)
-            corners = _detect_corners_on_smoothed_2x(pts_pre, is_closed, cor_2x, w2, h2)
+            pts_cor = _taubin_pass_2x(pts_2x, pts_2x, is_closed, base_pin, n_taubin=4, max_disp_2x=min(0.85, c_disp))
+            corners = _detect_corners_on_smoothed_2x(pts_cor, is_closed, cor_2x, w2, h2)
             pinned = base_pin | corners
             true_int_corners = corners & (~base_pin)
 
-            if np.any(true_int_corners):
-                pts_fair = _taubin_pass_2x(pts_2x, pts_2x, is_closed, pinned, n_taubin=n_pre, max_disp_2x=c_disp)
-                if n_med_pre > 0:
-                    pts_fair = _taubin_multiscale_2x(pts_fair, pts_2x, is_closed, pinned, n_med=n_med_pre, max_step=3, max_disp_2x=c_disp)
-            else:
-                pts_fair = pts_pre
+            pts_fair = _taubin_pass_2x(pts_2x, pts_2x, is_closed, pinned, n_taubin=n_pre, max_disp_2x=c_disp)
+            if n_med_pre > 0:
+                pts_fair = _taubin_multiscale_2x(pts_fair, pts_2x, is_closed, pinned, n_med=n_med_pre, max_step=3, max_disp_2x=c_disp)
 
             gr_val = float(reg_gray[r_right]) if (reg_gray is not None and r_right >= 0) else None
             gl_val = float(reg_gray[r_left]) if (reg_gray is not None and r_left >= 0) else None

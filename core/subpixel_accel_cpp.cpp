@@ -487,7 +487,7 @@ void detect_corners_on_smoothed_2x(
             bool has_k3 = is_closed ? closed_k3 : (idx >= k3 && idx < m - k3);
             bool keep = false;
             if (!has_k2) {
-                keep = (v4_c >= 0.46) && (cos_ang < 0.45);
+                keep = (cos_ang < 0.22) || ((v4_c >= 0.46) && (cos_ang < 0.45));
             } else {
                 int j_prev = is_closed ? ((idx - k2 + m) % m) : (idx - k2);
                 int j_next = is_closed ? ((idx + k2) % m) : (idx + k2);
@@ -497,7 +497,8 @@ void detect_corners_on_smoothed_2x(
                 double w2y = pts[j_next].y - pts[idx].y;
                 double cos2 = (w1x * w2x + w1y * w2y) / std::max(std::hypot(w1x, w1y) * std::hypot(w2x, w2y), 1e-6);
                 keep = (cos2 < 0.66) || (cos2 < 0.80 && v4_c >= 0.45) || (cos_ang < -0.35 && v4_c >= 0.48);
-                if (keep && has_k3) {
+                bool sharp_k2 = (cos_ang < 0.25) && (cos2 < 0.35);
+                if (keep && has_k3 && !sharp_k2) {
                     int u_prev = is_closed ? ((idx - k3 + m) % m) : (idx - k3);
                     int u_next = is_closed ? ((idx + k3) % m) : (idx + k3);
                     double u1x = pts[idx].x - pts[u_prev].x;
@@ -803,7 +804,7 @@ bool try_fit_arc(const Vec2* pts, int n, double tol, Prim& out_p) {
     if (denom <= 1e-8) return false;
     double d_c = numer / denom;
     double R = std::hypot(0.5 * L, d_c);
-    if (R < 1.0 || R > 1500.0) return false;
+    if (R < 1.0 || R > 800.0) return false;
 
     double ox = midx + d_c * ux, oy = midy + d_c * uy;
     for (int i = 1; i < n - 1; ++i) {
@@ -823,7 +824,7 @@ bool try_fit_arc(const Vec2* pts, int n, double tol, Prim& out_p) {
         if (da > max_da) max_da = da;
         prev_a = cur_a;
     }
-    if (std::abs(tot_a) < 0.08 || std::abs(tot_a) > 2.88) return false;
+    if (std::abs(tot_a) < 0.18 || std::abs(tot_a) > 2.88) return false;
     if (tot_a > 0.0 && min_da < -0.18) return false;
     if (tot_a < 0.0 && max_da > 0.18) return false;
 
@@ -1041,8 +1042,8 @@ void fit_smooth_seg(const Vec2* pts, int n, double tol, int depth, std::vector<P
     }
     double chord_len = std::hypot(pts[n - 1].x - pts[0].x, pts[n - 1].y - pts[0].y);
     double line_tol = (depth == 0)
-        ? std::min(tol, std::max(0.075, std::min(tol, 0.025 * chord_len)))
-        : std::min(0.055, 0.20 * tol);
+        ? std::min(tol, std::max(0.14, 0.045 * chord_len))
+        : std::min(tol, std::max(0.11, 0.035 * chord_len));
 
     int wi_l = 1;
     double me_l = 0.0;
@@ -1050,6 +1051,28 @@ void fit_smooth_seg(const Vec2* pts, int n, double tol, int depth, std::vector<P
         Prim p{}; p.kind = 0; p.v[0] = pts[n - 1].x; p.v[1] = pts[n - 1].y;
         out.push_back(p);
         return;
+    }
+    // Sharp 2-leg piecewise-linear corner (`L + L`) check BEFORE higher-order curves
+    if (n >= 7 && wi_l >= 2 && wi_l <= n - 3) {
+        double v1x = pts[wi_l].x - pts[0].x, v1y = pts[wi_l].y - pts[0].y;
+        double v2x = pts[n - 1].x - pts[wi_l].x, v2y = pts[n - 1].y - pts[wi_l].y;
+        double l1 = std::hypot(v1x, v1y), l2 = std::hypot(v2x, v2y);
+        if (l1 >= 1.5 && l2 >= 1.5) {
+            double cos_t = (v1x * v2x + v1y * v2y) / (l1 * l2);
+            if (cos_t <= 0.80) {
+                double sub_lt = 0.42 * tol;
+                double me1 = 0.0, me2 = 0.0;
+                int w1 = 0, w2_i = 0;
+                if (try_fit_line(pts, wi_l + 1, sub_lt, me1, w1) &&
+                    try_fit_line(pts + wi_l, n - wi_l, sub_lt, me2, w2_i)) {
+                    Prim p1{}; p1.kind = 0; p1.v[0] = pts[wi_l].x; p1.v[1] = pts[wi_l].y;
+                    Prim p2{}; p2.kind = 0; p2.v[0] = pts[n - 1].x; p2.v[1] = pts[n - 1].y;
+                    out.push_back(p1);
+                    out.push_back(p2);
+                    return;
+                }
+            }
+        }
     }
     Prim pa{};
     if (try_fit_arc(pts, n, tol, pa)) {
@@ -2030,7 +2053,33 @@ LUMINA_EXPORT void* extract_planar_graph_c(
                     if (cv > max_c) max_c = cv;
                 }
                 double mean_b = b_sum / std::max(1, i1 - i0);
-                if (mean_b < 0.26 || (mean_b < 0.42 && max_c < 0.25)) is_soft = true;
+                if (mean_b < 0.26 || (mean_b < 0.42 && max_c < 0.25)) {
+                    is_soft = true;
+                    // Never treat low-contrast geometric rectangles (sharp 90-deg corners at k1=5 & k2=9) as corner-free soft gradients
+                    int m_chk = rc.is_closed ? (nv - 1) : nv;
+                    if (m_chk >= 19) {
+                        std::vector<Vec2> pts_chk = pts_2x;
+                        taubin_pass_2x(pts_chk, pts_2x, rc.is_closed, base_pin, 4, 0.80);
+                        int p_lo = rc.is_closed ? 0 : 9;
+                        int p_hi = rc.is_closed ? m_chk : (m_chk - 9);
+                        for (int idx = p_lo; idx < p_hi; ++idx) {
+                            int i1p = rc.is_closed ? ((idx - 5 + m_chk) % m_chk) : (idx - 5);
+                            int i1n = rc.is_closed ? ((idx + 5) % m_chk) : (idx + 5);
+                            int i2p = rc.is_closed ? ((idx - 9 + m_chk) % m_chk) : (idx - 9);
+                            int i2n = rc.is_closed ? ((idx + 9) % m_chk) : (idx + 9);
+                            double a1x = pts_chk[idx].x - pts_chk[i1p].x, a1y = pts_chk[idx].y - pts_chk[i1p].y;
+                            double a2x = pts_chk[i1n].x - pts_chk[idx].x, a2y = pts_chk[i1n].y - pts_chk[idx].y;
+                            double b1x = pts_chk[idx].x - pts_chk[i2p].x, b1y = pts_chk[idx].y - pts_chk[i2p].y;
+                            double b2x = pts_chk[i2n].x - pts_chk[idx].x, b2y = pts_chk[i2n].y - pts_chk[idx].y;
+                            double cos1 = (a1x * a2x + a1y * a2y) / std::max(std::hypot(a1x, a1y) * std::hypot(a2x, a2y), 1e-6);
+                            double cos2 = (b1x * b2x + b1y * b2y) / std::max(std::hypot(b1x, b1y) * std::hypot(b2x, b2y), 1e-6);
+                            if (cos1 < 0.35 && cos2 < 0.45) {
+                                is_soft = false;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         }
         chain_soft[ci] = is_soft ? 1 : 0;
@@ -2054,31 +2103,21 @@ LUMINA_EXPORT void* extract_planar_graph_c(
             int n_post = (min_r > 1.0) ? 8 : 6;
             int n_med_post = (min_r >= 1.0 || fine_rim) ? 6 : 0;
 
-            std::vector<Vec2> pts_pre = pts_2x;
-            taubin_pass_2x(pts_pre, pts_2x, rc.is_closed, base_pin, n_pre, c_disp);
-            if (n_med_pre > 0) {
-                taubin_multiscale_2x(pts_pre, pts_2x, rc.is_closed, base_pin, n_med_pre, 3, c_disp);
-            }
-            detect_corners_on_smoothed_2x(pts_pre, rc.is_closed, cor_2x, w2, h2, chain_corners[ci]);
+            std::vector<Vec2> pts_cor = pts_2x;
+            taubin_pass_2x(pts_cor, pts_2x, rc.is_closed, base_pin, 4, std::min(0.85, c_disp));
+            detect_corners_on_smoothed_2x(pts_cor, rc.is_closed, cor_2x, w2, h2, chain_corners[ci]);
             chain_pinned[ci].resize(nv);
             std::vector<uint8_t> true_int_corners(nv, 0);
-            bool any_new_cor = false;
             for (int i = 0; i < nv; ++i) {
                 chain_pinned[ci][i] = (base_pin[i] || chain_corners[ci][i]) ? 1 : 0;
                 if (chain_corners[ci][i] && !base_pin[i]) {
                     true_int_corners[i] = 1;
-                    any_new_cor = true;
                 }
             }
-            std::vector<Vec2> pts_fair;
-            if (any_new_cor) {
-                pts_fair = pts_2x;
-                taubin_pass_2x(pts_fair, pts_2x, rc.is_closed, chain_pinned[ci], n_pre, c_disp);
-                if (n_med_pre > 0) {
-                    taubin_multiscale_2x(pts_fair, pts_2x, rc.is_closed, chain_pinned[ci], n_med_pre, 3, c_disp);
-                }
-            } else {
-                pts_fair = std::move(pts_pre);
+            std::vector<Vec2> pts_fair = pts_2x;
+            taubin_pass_2x(pts_fair, pts_2x, rc.is_closed, chain_pinned[ci], n_pre, c_disp);
+            if (n_med_pre > 0) {
+                taubin_multiscale_2x(pts_fair, pts_2x, rc.is_closed, chain_pinned[ci], n_med_pre, 3, c_disp);
             }
             bool has_g = (reg_gray != nullptr && rc.r_right >= 0 && rc.r_left >= 0);
             double gr_v = has_g ? static_cast<double>(reg_gray[rc.r_right]) : 0.0;

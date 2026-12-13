@@ -129,7 +129,14 @@ def solve_inverse_psf_colors_2x(
         face_okC = np.hypot(face_ok[:, 1], face_ok[:, 2])
         max_rgb_f = np.max(out_rgbs, axis=1)
 
-        # Pre-index pixel indices for narrow/small candidate faces so healed rims sample their cleanest core top-40%
+        is_dark_bg_pre = (
+            (face_ok[:, 0] <= 0.25)
+            & (max_rgb_f <= 32)
+            & (areas >= 1200.0)
+            & (rm_all >= 4.2)
+        )
+
+        # Pre-index pixel indices for narrow/small candidate faces so healed outer dark-bg rims sample their cleanest core top-40%
         is_debleed_cand = (
             (areas >= 4)
             & (face_ok[:, 0] >= 0.46)
@@ -175,10 +182,12 @@ def solve_inverse_psf_colors_2x(
                 f_b = float(np.sum(f_ws * f_ok[:, 2]))
                 f_L = float(np.sum(f_ws * f_ok[:, 0]))
 
-                # On healed elongated rims (`area >= 48, rm <= 2.4`), anchor on the top-40% pixels furthest from vivid flank chroma!
+                # On healed elongated OUTER rims hugging a solid dark background (`area >= 48, rm <= 2.4`),
+                # anchor on the top-40% pixels furthest from vivid flank chroma (never shift interior strokes!).
                 L_o, a_o, b_o = float(face_ok[r_id, 0]), float(face_ok[r_id, 1]), float(face_ok[r_id, 2])
+                touches_dark_bg = any(is_dark_bg_pre[nb] for nb, _ in adj_w[r_id])
                 p_slice = p_hit_c[sp_c[ci_idx] : sp_c[ci_idx + 1]]
-                if len(p_slice) >= 32 and rm_r <= 2.45:
+                if touches_dark_bg and len(p_slice) >= 32 and rm_r <= 2.45:
                     pix_u8 = cln_u8_flat[p_slice]
                     # Exclude dark outer halo pixels when bright rim core exists
                     p_mrgb = np.max(pix_u8, axis=1)
@@ -200,7 +209,14 @@ def solve_inverse_psf_colors_2x(
                 C_o = math.hypot(a_o, b_o)
                 if L_o < float(np.min(f_ok[:, 0])) - 0.26 and C_o < 0.055 and L_o < 0.42:
                     continue
-                chroma_gate = 1.0 if a_o > 0.025 else float(np.clip((C_o - 0.058) / 0.035, 0.0, 1.0))
+                if (not touches_dark_bg) and L_o < 0.48 and C_o < 0.105 and f_L > L_o + 0.16:
+                    continue
+                # True pink/magenta/crimson rims have `a_o > 1.55 * b_o` (or touch a dark bg); interior warm
+                # brown/terracotta lines (`b_o > 0.035, a_o <= 1.55 * b_o` flanked by yellow/orange `f_b > 0.04`)
+                # must stay natural warm brown instead of having yellow subtracted into neon magenta/crimson!
+                if (not touches_dark_bg) and b_o > 0.035 and f_b > 0.04 and a_o <= 1.55 * b_o:
+                    continue
+                chroma_gate = 1.0 if (a_o > 0.045 and a_o > 1.55 * b_o) else float(np.clip((C_o - 0.058) / 0.035, 0.0, 1.0))
                 if chroma_gate <= 1e-4:
                     continue
 
@@ -276,6 +292,14 @@ def solve_inverse_psf_colors_2x(
                     if len(flks) < 2:
                         continue
                     bg_nb = max(flks, key=lambda nb: float(areas[nb]))
+                    # Sibling-rim crosstalk propagation applies STRICTLY to neon/colored letter rims on a
+                    # solid dark background (e.g. STAR), never between a red bubble rim & dark-brown pillar line!
+                    if not (
+                        float(post_ok[bg_nb, 0]) <= 0.25
+                        and int(np.max(out_rgbs[bg_nb])) <= 32
+                        and float(rm_all[bg_nb]) >= 4.2
+                    ):
+                        continue
                     viv_nbs = [nb for nb in flks if nb != bg_nb and float(post_C[nb]) >= 0.095]
                     if not viv_nbs:
                         continue
@@ -333,7 +357,7 @@ def solve_inverse_psf_colors_2x(
                         t = ((av_r - au_c) * dx + (bv_r - bu_c) * dy) / d2
                         if 0.08 <= t <= 0.82:
                             perp = math.hypot(av_r - (au_c + t * dx), bv_r - (bu_c + t * dy))
-                            if perp <= 0.046 and abs(float(raw_ok[rv, 0]) - float(post_ok[ra, 0])) <= 0.25:
+                            if perp <= 0.046 and abs(float(raw_ok[rv, 0]) - float(post_ok[ra, 0])) <= 0.18:
                                 out_rgbs[rv] = out_rgbs[ra]
                                 post_ok[rv] = post_ok[ra]
                                 post_C[rv] = post_C[ra]
@@ -342,7 +366,12 @@ def solve_inverse_psf_colors_2x(
             # Around any single bright fill `f_id` (e.g. letter 'F', 'k', 't', 'h'), unify minor foreign-glow-bleed
             # rim segments (`area <= 280`, e.g. 'S' green glow contaminating 'F' bottom tip, or cyan/teal scraps on 'k'/'h')
             # and slightly shifted sibling segments into `f_id`'s single clean dominant rim color!
-            is_dark_ic = (post_ok[:, 0] <= 0.25) & (np.max(out_rgbs, axis=1) <= 28) & (areas >= 200.0)
+            is_dark_ic = (
+                (post_ok[:, 0] <= 0.25)
+                & (np.max(out_rgbs, axis=1) <= 28)
+                & (areas >= 1200.0)
+                & (rm_all >= 4.2)
+            )
             is_rim_ic = (
                 (areas >= 6.0)
                 & (areas <= 1800.0)
