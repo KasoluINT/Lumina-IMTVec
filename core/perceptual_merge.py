@@ -3082,13 +3082,14 @@ def complete_stroke_and_rim_paths_2x(
                 best_perp = d_deb
 
                 # Check 2: Observed `v` sits inside convex `4:2:0` crosstalk segment `[debleed(u), F_flank]` (including flank mean!)
-                if not cone_ok:
+                if not cone_ok and abs(lv_obs - float(oklabs[u, 0])) <= 0.26:
                     targets_ok = [oklabs[fv] for fv in shared_flanks if float(ok_C[fv]) >= 0.080 or float(oklabs[fv, 0]) >= 0.65]
                     if len(shared_flanks) >= 2:
                         f_ws_s = np.array([adj_map[v][fv] for fv in shared_flanks], dtype=np.float64)
                         f_ws_s /= max(float(f_ws_s.sum()), 1.0)
                         targets_ok.append(np.sum(oklabs[shared_flanks] * f_ws_s[:, None], axis=0))
                     for f_tgt in targets_ok:
+                        fl_tgt = float(f_tgt[0])
                         dx = float(f_tgt[1]) - au_ok
                         dy = float(f_tgt[2]) - bu_ok
                         d2 = dx * dx + dy * dy
@@ -3098,7 +3099,13 @@ def complete_stroke_and_rim_paths_2x(
                                 px = au_ok + t * dx
                                 py = bu_ok + t * dy
                                 perp = math.hypot(av_obs - px, bv_obs - py)
-                                if perp <= 0.052 and abs(lv_obs - (lu_ok + t * (float(f_tgt[0]) - lu_ok))) <= 0.24:
+                                l_lo = min(lu_ok, fl_tgt) - 0.10
+                                l_hi = max(lu_ok, fl_tgt) + 0.10
+                                if (
+                                    perp <= 0.052
+                                    and (l_lo <= lv_obs <= l_hi)
+                                    and abs(lv_obs - (lu_ok + t * (fl_tgt - lu_ok))) <= 0.16
+                                ):
                                     cone_ok = True
                                     if perp < best_perp:
                                         best_perp = perp
@@ -3141,9 +3148,15 @@ def complete_stroke_and_rim_paths_2x(
             ru, rv = _rfind(u), _rfind(v)
             if ru == rv:
                 continue
-            # Prevent transitive drift between two large distinct-hue anchors (e.g. cyan bottom vs green top of 'S')
+            # Never allow a non-thin / compact root (e.g. bright pearl `r_m > 1.70`) to be transitively hijacked
+            # through a tiny shared AA sliver `v` into an unrelated dark rim!
+            if rv != v and (areas[rv] > 1450 or float(r_m[rv]) > 1.70 or float(circ_inv[rv]) < 1.60):
+                continue
+            # Prevent transitive lightness or chroma drift between distinct-color anchors
+            if areas[rv] >= 36 and abs(float(oklabs[ru, 0]) - float(oklabs[rv, 0])) > 0.22:
+                continue
             if math.hypot(anchor_ok[ru, 1] - anchor_ok[rv, 1], anchor_ok[ru, 2] - anchor_ok[rv, 2]) > 0.095:
-                if areas[rv] >= 320 and float(r_m[rv]) >= 1.35:
+                if areas[rv] >= 100 and float(r_m[rv]) >= 1.35:
                     continue
             par[rv] = ru
             did_merge += 1
@@ -3186,7 +3199,10 @@ def complete_stroke_and_rim_paths_2x(
         ok_H = np.degrees(np.arctan2(oklabs[:, 2], oklabs[:, 1])) % 360.0
         perim_f = perim_arr.astype(np.float64)
         r_m = areas / perim_f
-        is_dark = (oklabs[:, 0] <= 0.25) & (np.max(mean_rgb, axis=1) <= 28) & (areas >= 200)
+        circ_inv3 = (perim_f * perim_f) / np.maximum(12.56637 * areas.astype(np.float64), 1.0)
+        # Solid dark background ONLY (`r_m >= 4.2, areas >= 1200`) — never confuse thin black ink lineart
+        # networks (`r_m ~ 1.3..3.0`, e.g. cel-shaded illustrations) with solid dark space backgrounds (`STAR`)!
+        is_dark = (oklabs[:, 0] <= 0.25) & (np.max(mean_rgb, axis=1) <= 28) & (areas >= 1200) & (r_m >= 4.2)
 
         adj_map3: list[dict[int, int]] = [{} for _ in range(cur_n)]
         for u, v, w_uv in zip(ea.tolist(), eb.tolist(), w_arr.tolist()):
@@ -3198,7 +3214,15 @@ def complete_stroke_and_rim_paths_2x(
 
         # 3A: Per-fill dominant rim cleanup — group using DE-BLEEDED OKLab hue (plus spatial sibling anchor cone)
         # so yellow-bled pink rims (e.g. 'F' lower stem) group with 'F''s hot-pink rim rather than 'S''s green glow!
-        is_cand_rim = (areas >= 6) & (areas <= 1600) & (r_m <= 2.65) & (oklabs[:, 0] >= 0.42) & (~is_dark)
+        # Require elongated ribbon geometry (`circ_inv >= 1.45`) so compact circular pearls/studs/highlights are never touched.
+        is_cand_rim = (
+            (areas >= 6)
+            & (areas <= 1600)
+            & (r_m <= 2.65)
+            & (circ_inv3 >= 1.45)
+            & (oklabs[:, 0] >= 0.42)
+            & (~is_dark)
+        )
         deb_ok3 = oklabs.copy()
         for r3 in np.nonzero(is_cand_rim)[0].tolist():
             flks3 = [(nb, w_rn) for nb, w_rn in adj_map3[r3].items() if areas[nb] >= max(200, 2 * int(areas[r3]))]
@@ -3289,6 +3313,8 @@ def complete_stroke_and_rim_paths_2x(
                 for d_id in dom_ids:
                     if d_id == dom_main:
                         continue
+                    if abs(float(oklabs[d_id, 0]) - float(oklabs[dom_main, 0])) > 0.24:
+                        continue
                     adj_dom_d = [nb_d for nb_d in dom_set if nb_d != d_id and nb_d in adj_map3[d_id]]
                     if adj_dom_d:
                         remap3[d_id] = dom_main
@@ -3302,8 +3328,15 @@ def complete_stroke_and_rim_paths_2x(
                 for r_min, w_min in min_grp:
                     max_min_a = 360 if is_compact_glyph else 260
                     max_min_w = 0.45 if is_compact_glyph else 0.25
+                    # Never swallow bright specular highlights/pearls brighter than the fill or wildly different in L
+                    if float(oklabs[r_min, 0]) > float(oklabs[f_id, 0]) + 0.05:
+                        continue
                     if w_min <= max_min_w * tot_w_f and areas[r_min] <= max_min_a:
-                        adj_dom = [d_id for d_id in dom_ids if d_id in adj_map3[r_min]]
+                        adj_dom = [
+                            d_id for d_id in dom_ids
+                            if d_id in adj_map3[r_min]
+                            and abs(float(oklabs[r_min, 0]) - float(oklabs[d_id, 0])) <= 0.24
+                        ]
                         if adj_dom:
                             target_d = max(adj_dom, key=lambda rid: adj_map3[r_min][rid])
                             remap3[r_min] = target_d
@@ -3365,7 +3398,7 @@ def complete_stroke_and_rim_paths_2x(
         ).astype(np.uint8)
         ok4 = srgb_to_oklab(mrgb4[:, None, :]).reshape(cur_n, 3).astype(np.float64)
         rm4 = areas4 / perim_arr4.astype(np.float64)
-        is_dark4 = (ok4[:, 0] <= 0.25) & (np.max(mrgb4, axis=1) <= 28) & (areas4 >= 200)
+        is_dark4 = (ok4[:, 0] <= 0.25) & (np.max(mrgb4, axis=1) <= 28) & (areas4 >= 1200) & (rm4 >= 4.2)
         is_bright_fill4 = (ok4[:, 0] >= 0.74) & (areas4 >= 250) & (rm4 >= 2.2)
 
         if bool(np.any(is_dark4)) and bool(np.any(is_bright_fill4)):

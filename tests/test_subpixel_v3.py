@@ -517,7 +517,28 @@ def test_anti_beading_sandwich_and_boundary_smoothing() -> None:
     assert len(np.unique(p1_out[12:80, 30:32])) == 1, "Bleached subpixel-phase ink segments must unify into 1 stroke!"
     # Genuine red painted line (rows 10:60, cols 88:90) must stay distinct from dark ink anchor (rows 60:80)!
     assert p1_out[30, 88] != p1_out[70, 88], "Genuine red painted line must NOT merge into dark ink!"
-    print("[TESTS PASS] upstream anti-beading (sandwich split + 4-connected smoothing + bleached-ink unification)")
+
+    # 3b. Phase 2 transitive Union-Find hijack & Phase 3A lineart-vs-dark-bg pearl guard:
+    #     A bright cream pearl (r_m > 1.7, L ~ 0.94) touching a small tan AA bridge touching a dark brown
+    #     inner rim (L ~ 0.42) inside an orange ring next to thin black lineart (r_m ~ 2.0) must NEVER merge
+    #     into the dark brown rim!
+    pr = np.zeros((80, 100), dtype=np.int32)
+    pr[:, :] = 1             # orange ring fill (#f9b53f)
+    pr[0:4, :] = 2           # thin black lineart border (r_m ~ 1.9, NOT a solid dark background!)
+    pr[4:7, 0:100] = 3       # thin dark red-brown inner rim (#742c14)
+    pr[7:21, 35:49] = 4      # bright cream pearl (#f7f4c2, 14x14=196 subpx, r_m=3.5)
+    pr[7:10, 49:58] = 5      # small tan AA bridge (27 subpx) touching pearl + dark rim + orange fill!
+    pr_cols = np.array(
+        [[0, 0, 0], [249, 181, 63], [9, 12, 9], [116, 44, 20], [247, 244, 194], [183, 124, 70]],
+        dtype=np.uint8,
+    )
+    pr_clean = pr_cols[pr]
+    pr_bnd = np.full(pr.shape, 0.80, dtype=np.float32)
+    pr_ic = np.zeros(pr.shape, dtype=np.float32)
+    pr_sk = np.zeros(pr.shape, dtype=bool)
+    pr_out, _ = complete_stroke_and_rim_paths_2x(pr, 6, pr_clean, pr_bnd, pr_ic, pr_sk, max_passes=2)
+    assert pr_out[14, 42] != pr_out[5, 20], "Bright cream pearl must NEVER transitively merge into dark brown rim!"
+    print("[TESTS PASS] upstream anti-beading (sandwich split + 4-connected smoothing + bleached-ink + pearl guard)")
 
 
 def test_stroke_integrity_smudges_colinear_and_min_width() -> None:
