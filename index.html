@@ -946,6 +946,37 @@ summary.adv-summary {
   cursor: pointer;
 }
 summary.adv-summary::-webkit-details-marker { display: none; }
+.adv-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.adv-live {
+  font-size: var(--text-caption-2);
+  font-weight: 600;
+  color: var(--hud-muted);
+  white-space: nowrap;
+}
+.adv-note {
+  font-size: var(--text-caption-2);
+  line-height: 1.45;
+  color: var(--label-2);
+  margin-top: 2px;
+}
+.segmented--presets {
+  display: grid;
+  grid-template-columns: 1.45fr 1fr 1fr 1fr;
+  width: 100%;
+  padding: 2px;
+  border-radius: 8px;
+}
+.segmented--presets button {
+  min-height: 26px;
+  padding: 0 6px;
+  font-size: var(--text-caption-2);
+  font-variant-numeric: tabular-nums;
+}
 .chevron-svg {
   width: 15px;
   height: 15px;
@@ -969,6 +1000,68 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
 .field-row label {
   font-size: var(--text-footnote);
   color: var(--label-2);
+}
+.field-label-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.help-tip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--hud-muted);
+  cursor: help;
+  flex-shrink: 0;
+  transition: color var(--dur-fast) ease-out, background var(--dur-fast) ease-out;
+}
+.help-tip::before {
+  content: "";
+  position: absolute;
+  inset: -6px;
+}
+.help-tip svg { width: 15px; height: 15px; }
+.help-tip:hover,
+.help-tip:focus-visible {
+  color: var(--accent-text);
+  background: var(--accent-tint);
+}
+.floating-tip {
+  position: fixed;
+  z-index: 60;
+  width: min(292px, calc(100vw - 24px));
+  padding: 11px 13px;
+  border-radius: 13px;
+  color: var(--label);
+  font-size: var(--text-caption-1);
+  line-height: 1.5;
+  pointer-events: none;
+}
+.floating-tip-title {
+  font-weight: 600;
+  color: var(--label);
+  margin-bottom: 6px;
+}
+.floating-tip-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  color: var(--hud-muted);
+}
+.floating-tip-list strong {
+  color: var(--accent-text);
+  font-weight: 600;
 }
 .field {
   width: 96px;
@@ -1090,6 +1183,9 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
   align-items: center;
   justify-content: center;
   user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
+  touch-action: none;
   cursor: grab;
   background: var(--canvas-bg);
 }
@@ -1154,34 +1250,64 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
   font-size: var(--text-subhead);
 }
 
-/* Artwork Canvas & Split Curtain */
+/* Artwork Canvas & Split Curtain (GPU-Composited Zero-Repaint Layers) */
 .canvas-wrap {
   position: relative;
+  flex-shrink: 0;
   transform-origin: center center;
   box-shadow: var(--artwork-shadow);
   line-height: 0;
+  will-change: transform;
+  -webkit-user-drag: none;
+  user-select: none;
 }
-.canvas-wrap img {
-  display: block;
-  max-width: none;
-  pointer-events: none;
-}
-.layer-overlay {
+.stage-layers {
   position: absolute;
   inset: 0;
   overflow: hidden;
   pointer-events: none;
 }
+.layer-clip {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  will-change: transform;
+  backface-visibility: hidden;
+}
+.canvas-wrap img {
+  display: block;
+  max-width: none;
+  pointer-events: none;
+  -webkit-user-drag: none;
+  user-select: none;
+  will-change: transform;
+  backface-visibility: hidden;
+}
 .curtain-line {
   position: absolute;
   top: 0;
   bottom: 0;
+  left: 0;
   width: 2px;
-  transform: translateX(-1px);
-  background: rgba(255, 255, 255, 0.94);
+  background: rgba(255, 255, 255, 0.95);
   box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.35), 0 0 8px rgba(0, 0, 0, 0.25);
   cursor: ew-resize;
+  touch-action: none;
+  -webkit-user-drag: none;
+  user-select: none;
+  will-change: transform;
   z-index: 8;
+}
+/* Generous 24px invisible hit strip along the full divider height */
+.curtain-line::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -11px;
+  right: -11px;
+  cursor: ew-resize;
 }
 .curtain-knob {
   position: absolute;
@@ -1199,8 +1325,10 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
   justify-content: center;
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.24), inset 0 1px 0 #ffffff;
   transition: transform var(--dur-fast) ease-out;
+  pointer-events: none;
 }
-.curtain-line:hover .curtain-knob { transform: translate(-50%, -50%) scale(1.06); }
+.curtain-line:hover .curtain-knob,
+.curtain-line.dragging .curtain-knob { transform: translate(-50%, -50%) scale(1.08); }
 .curtain-knob svg { width: 16px; height: 16px; }
 
 /* Split View Corner Badges (Liquid Glass functional overlay) */
@@ -1670,7 +1798,7 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
           <div class="doc-title-row">
             <span class="brand-badge">Lumina-IMTVec</span>
             <h1 class="doc-title" id="docTitle">Subpixel-Vec Studio</h1>
-            <button type="button" class="ver-pill" id="verPill" title="点击检查 GitHub 最新版本">v3.1.0</button>
+            <button type="button" class="ver-pill" id="verPill" title="点击检查 GitHub 最新版本">v3.1.1</button>
           </div>
           <div class="doc-sub" id="docSub">纯平涂亚像素矢量重构 · Lumina Studio 原生适配</div>
         </div>
@@ -1844,23 +1972,55 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
             <details class="adv-details" id="advDetails">
               <summary class="list-row adv-summary">
                 <span class="row-title">高级参数微调</span>
-                <svg class="chevron-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M6 3.5L10.5 8 6 12.5"/>
-                </svg>
+                <span class="adv-right">
+                  <span class="adv-live tabular" id="advLiveSummary">128 色 · 0.30</span>
+                  <svg class="chevron-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M6 3.5L10.5 8 6 12.5"/>
+                  </svg>
+                </span>
               </summary>
               <div class="adv-body">
                 <div class="field-row">
                   <label for="advColors">色数上限 (8–256)</label>
-                  <input type="number" class="field" id="advColors" min="8" max="256" step="1" placeholder="按档位">
+                  <input type="number" class="field" id="advColors" min="8" max="256" step="1" value="128">
                 </div>
                 <div class="field-row">
-                  <label for="advTol">曲线容差 tol (px)</label>
-                  <input type="number" class="field" id="advTol" min="0.10" max="1.20" step="0.02" placeholder="按档位">
+                  <span class="field-label-wrap">
+                    <label for="advTol">曲线容差 tol (px)</label>
+                    <button type="button" class="help-tip" id="tolHelpBtn" aria-label="曲线容差参数说明" aria-describedby="tolTooltip">
+                      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <circle cx="8" cy="8" r="6.3"/>
+                        <path d="M6.3 6.2a1.75 1.75 0 0 1 3.35.65c0 1.05-1.65 1.25-1.65 2.3"/>
+                        <circle cx="8" cy="11.55" r="0.65" fill="currentColor" stroke="none"/>
+                      </svg>
+                    </button>
+                  </span>
+                  <input type="number" class="field" id="advTol" min="0.10" max="1.50" step="0.02" value="0.30">
+                </div>
+                <div class="field-row">
+                  <span class="field-label-wrap">
+                    <label for="advMinArea">最小区块合并 (px²)</label>
+                    <button type="button" class="help-tip" id="minAreaHelpBtn" aria-label="最小区块合并参数说明" aria-describedby="minAreaTooltip">
+                      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <circle cx="8" cy="8" r="6.3"/>
+                        <path d="M6.3 6.2a1.75 1.75 0 0 1 3.35.65c0 1.05-1.65 1.25-1.65 2.3"/>
+                        <circle cx="8" cy="11.55" r="0.65" fill="currentColor" stroke="none"/>
+                      </svg>
+                    </button>
+                  </span>
+                  <input type="number" class="field" id="advMinArea" min="0" max="200" step="1" value="0" placeholder="0=自动">
+                </div>
+                <div class="segmented segmented--presets" id="minAreaPresets" role="group" aria-label="最小区块合并快捷预设">
+                  <button type="button" class="active" data-min-area="0" aria-pressed="true">自动 (0)</button>
+                  <button type="button" data-min-area="4" aria-pressed="false">4</button>
+                  <button type="button" data-min-area="8" aria-pressed="false">8</button>
+                  <button type="button" data-min-area="20" aria-pressed="false">20</button>
                 </div>
                 <div class="field-row" hidden>
                   <label for="advGradRmse">渐变合并 RMSE 阈值</label>
-                  <input type="number" class="field" id="advGradRmse" min="2.0" max="14.0" step="0.2" placeholder="按档位">
+                  <input type="number" class="field" id="advGradRmse" min="2.0" max="14.0" step="0.2" value="5.8">
                 </div>
+                <div class="adv-note" id="advNote">点击渐变档位时自动填入色数与容差默认值；最小区块合并默认 0（智能清噪并保护高反差小圆点），切换档位不会重置。</div>
               </div>
             </details>
           </div>
@@ -1877,7 +2037,7 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
           <div class="prog-track"><div class="prog-fill" id="progFill"></div></div>
         </div>
         <button type="button" class="btn btn--prominent btn--block" id="runBtn" disabled>开始矢量化</button>
-        <button type="button" class="btn btn--tinted btn--block" id="rerunBtn" hidden>重算当前作品</button>
+        <button type="button" class="btn btn--tinted btn--block" id="rerunBtn" title="使用当前左侧检查器中的参数重新计算选中作品" hidden>重算当前作品</button>
       </div>
     </aside>
 
@@ -1919,9 +2079,13 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
 
         <!-- True-Vector Artwork Stage -->
         <div class="canvas-wrap" id="canvasWrap" hidden>
-          <img id="imgBase" alt="画布底层图像">
-          <div class="layer-overlay" id="layerOverlay">
-            <img id="imgTop" alt="画布矢量叠加图层">
+          <div class="stage-layers">
+            <div class="layer-clip layer-base" id="layerBase">
+              <img id="imgBase" alt="画布底层图像" draggable="false">
+            </div>
+            <div class="layer-clip layer-overlay" id="layerOverlay">
+              <img id="imgTop" alt="画布矢量叠加图层" draggable="false">
+            </div>
           </div>
           <div class="curtain-line" id="curtainLine" role="separator" aria-orientation="vertical" aria-label="拖动调整原图与矢量对比位置">
             <div class="curtain-knob" aria-hidden="true">
@@ -1991,14 +2155,30 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
       </section>
     </main>
   </div>
+
+  <!-- Global Viewport-Clamped Tooltips (never clipped by inspector overflow) -->
+  <div class="floating-tip glass-hud" id="tolTooltip" role="tooltip" hidden>
+    <div class="floating-tip-title">曲线容差 tol（轮廓拟合误差上限）</div>
+    <ul class="floating-tip-list">
+      <li><strong>调小（0.15 – 0.24）</strong>：更紧贴原图轮廓与细锐细节，但矢量节点增多、SVG 文件略大。</li>
+      <li><strong>调大（0.36 – 0.60）</strong>：轮廓更圆润平滑、自动抹平细微抖动，路径更精简且 Lumina 导入更快，但极细尖角可能略微变圆。</li>
+    </ul>
+  </div>
+  <div class="floating-tip glass-hud" id="minAreaTooltip" role="tooltip" hidden>
+    <div class="floating-tip-title">最小区块合并（原图 1× px² 面积阈值）</div>
+    <ul class="floating-tip-list">
+      <li><strong>0（智能自动，默认）</strong>：自动清除边缘杂色碎帽与微噪点，同时保留鼻尖黑点、眼部高光等孤立高反差小圆点。</li>
+      <li><strong>数值 &gt; 0（如 4 / 8 / 20 px²）</strong>：强制将小于该面积的所有小区块按最接近色差并入周边大区块，减少碎路径、提升 Lumina 3D 分层打印洁净度。</li>
+    </ul>
+  </div>
 </div>
 
 <script>
 const TIER_INFO = {
-  low:    { label: '低',   steps: '≤3 阶',  desc: '单区渐变最多 3 阶 · 赛璐璐硬分层 / 3D 打印友好' },
-  medium: { label: '中',   steps: '≤5 阶',  desc: '单区渐变最多 5 阶 · 柔和均衡分层与轻巧体积' },
-  high:   { label: '高',   steps: '≤8 阶',  desc: '单区渐变最多 8 阶 · 细腻腮红与肌肤光影（推荐）' },
-  ultra:  { label: '极致', steps: '≤14 阶', desc: '单区渐变最多 14 阶 · 局部 PCA 微阶，近乎无断层' },
+  low:    { label: '低',   steps: '≤3 阶',  colors: 56,  tol: 0.36, gradRmse: 8.0, desc: '单区渐变最多 3 阶 · 赛璐璐硬分层 / 3D 打印友好' },
+  medium: { label: '中',   steps: '≤5 阶',  colors: 88,  tol: 0.33, gradRmse: 6.8, desc: '单区渐变最多 5 阶 · 柔和均衡分层与轻巧体积' },
+  high:   { label: '高',   steps: '≤8 阶',  colors: 128, tol: 0.30, gradRmse: 5.8, desc: '单区渐变最多 8 阶 · 细腻腮红与肌肤光影（推荐）' },
+  ultra:  { label: '极致', steps: '≤14 阶', colors: 224, tol: 0.24, gradRmse: 3.8, desc: '单区渐变最多 14 阶 · 局部 PCA 微阶，近乎无断层' },
 };
 
 // Preview-only query hook (?theme=light|dark); default follows OS prefers-color-scheme per Apple HIG
@@ -2025,6 +2205,7 @@ const state = {
   pollTimer: null,
   peekPrevView: null,
   userTransformed: false,
+  advUserEdited: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -2053,6 +2234,45 @@ function toggleSidebar(forceState = null) {
 }
 $('sidebarToggleBtn').onclick = () => toggleSidebar();
 
+// Global viewport-clamped hover/focus tooltips (reusable, never clipped by inspector overflow)
+const floatingTips = [];
+function bindFloatingTooltip(btnId, tipId) {
+  const btn = $(btnId);
+  const tip = $(tipId);
+  if (!btn || !tip) return;
+  floatingTips.push(tip);
+  const show = () => {
+    floatingTips.forEach(t => { if (t !== tip) t.hidden = true; });
+    tip.hidden = false;
+    const br = btn.getBoundingClientRect();
+    const tr = tip.getBoundingClientRect();
+    const pad = 10;
+    // Prefer floating right beside the sidebar edge, or above the button if near viewport edge
+    let left = br.right + 10;
+    let top = br.top + br.height / 2 - tr.height / 2;
+    if (left + tr.width + pad > window.innerWidth) {
+      left = Math.max(pad, Math.min(window.innerWidth - tr.width - pad, br.left + br.width / 2 - tr.width / 2));
+      top = br.top - tr.height - 10;
+    }
+    top = Math.max(pad, Math.min(window.innerHeight - tr.height - pad, top));
+    tip.style.left = `${Math.round(left)}px`;
+    tip.style.top = `${Math.round(top)}px`;
+  };
+  const hide = () => { tip.hidden = true; };
+  btn.addEventListener('mouseenter', show);
+  btn.addEventListener('mouseleave', hide);
+  btn.addEventListener('focus', show);
+  btn.addEventListener('blur', hide);
+  btn.addEventListener('click', (e) => {
+    e.preventDefault();
+    if (tip.hidden) show(); else hide();
+  });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') hide(); });
+  document.querySelector('.sidebar-scroll')?.addEventListener('scroll', hide, { passive: true });
+}
+bindFloatingTooltip('tolHelpBtn', 'tolTooltip');
+bindFloatingTooltip('minAreaHelpBtn', 'minAreaTooltip');
+
 // Telemetry popover toggle
 function setPopoverOpen(open) {
   $('telemetryPopover').hidden = !open;
@@ -2070,7 +2290,7 @@ document.addEventListener('click', (e) => {
 
 // Server info + remote GitHub update check
 fetch('/api/info', { cache: 'no-store' }).then(r => r.json()).then(info => {
-  const vStr = 'v' + (info.release_version || '3.1.0');
+  const vStr = 'v' + (info.release_version || '3.1.1');
   $('verPill').dataset.baseVer = vStr;
   if (!$('verPill').textContent.includes('·')) $('verPill').textContent = vStr;
   const cpp = $('cppChip');
@@ -2092,13 +2312,23 @@ fetch('/api/info', { cache: 'no-store' }).then(r => r.json()).then(info => {
   if (info.cpp_available || hasGpu) {
     $('engineGroup').classList.add('is-accel');
   }
+  if (info.tiers && typeof info.tiers === 'object') {
+    for (const [k, cfg] of Object.entries(info.tiers)) {
+      if (TIER_INFO[k] && cfg) {
+        if (typeof cfg.target_colors === 'number') TIER_INFO[k].colors = cfg.target_colors;
+        if (typeof cfg.tol === 'number') TIER_INFO[k].tol = cfg.tol;
+        if (typeof cfg.max_grad_rmse === 'number') TIER_INFO[k].gradRmse = cfg.max_grad_rmse;
+      }
+    }
+    if (!state.advUserEdited) applyTierDefaultsToInputs(state.tier);
+  }
 }).catch(() => {});
 
 const IGNORED_VER_KEY = 'lumina_imtvec_ignored_ver';
 let updateRetryCount = 0;
 async function checkRemoteUpdate(manual = false) {
   const pill = $('verPill');
-  const baseVer = pill.dataset.baseVer || pill.textContent.split(' ')[0] || 'v3.1.0';
+  const baseVer = pill.dataset.baseVer || pill.textContent.split(' ')[0] || 'v3.1.1';
   pill.dataset.baseVer = baseVer;
   if (manual) pill.textContent = `${baseVer} · 检查中...`;
   try {
@@ -2141,8 +2371,47 @@ $('verPill').onclick = () => checkRemoteUpdate(true);
 checkRemoteUpdate(false);
 
 // Inspector controls bindings
+function parseMinArea(raw) {
+  const f = parseFloat(raw);
+  if (!Number.isFinite(f)) return 0;
+  return Math.round(Math.max(0, Math.min(200, f)) * 10) / 10;
+}
+
+function formatMinArea(val) {
+  const rounded = parseMinArea(val);
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+function syncMinAreaPresets(val) {
+  document.querySelectorAll('#minAreaPresets button[data-min-area]').forEach(b => {
+    const p = parseFloat(b.dataset.minArea);
+    const active = Math.abs(val - p) < 1e-6;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-pressed', String(active));
+  });
+}
+
+function updateAdvSummary() {
+  const ti = TIER_INFO[state.tier] || TIER_INFO.high;
+  const cVal = $('advColors').value.trim() || String(ti.colors);
+  const tVal = $('advTol').value.trim() || ti.tol.toFixed(2);
+  const minA = parseMinArea($('advMinArea').value);
+  const suffix = minA > 0 ? ` · ≥${formatMinArea(minA)}px²` : '';
+  $('advLiveSummary').textContent = `${cVal} 色 · ${tVal}${suffix}`;
+}
+
+function applyTierDefaultsToInputs(t) {
+  const ti = TIER_INFO[t] || TIER_INFO.high;
+  $('advColors').value = String(ti.colors);
+  $('advTol').value = Number(ti.tol).toFixed(2);
+  $('advGradRmse').value = Number(ti.gradRmse).toFixed(1);
+  // Note: #advMinArea depends on physical/print scale rather than color tier, so never reset it here
+  updateAdvSummary();
+}
+
 function selectTier(t) {
   state.tier = t;
+  state.advUserEdited = false;
   document.querySelectorAll('#tierGrid button[data-tier]').forEach(b => {
     const active = b.dataset.tier === t;
     b.classList.toggle('active', active);
@@ -2151,10 +2420,50 @@ function selectTier(t) {
   const ti = TIER_INFO[t];
   $('tierSummary').textContent = `${ti.label} · ${ti.steps}`;
   $('tierDesc').textContent = ti.desc;
+  applyTierDefaultsToInputs(t);
 }
 document.querySelectorAll('#tierGrid button[data-tier]').forEach(b => {
   b.onclick = () => selectTier(b.dataset.tier);
 });
+['advColors', 'advTol'].forEach(id => {
+  $(id).addEventListener('input', () => {
+    state.advUserEdited = true;
+    updateAdvSummary();
+  });
+  $(id).addEventListener('change', () => {
+    state.advUserEdited = true;
+    const ti = TIER_INFO[state.tier] || TIER_INFO.high;
+    if (id === 'advColors') {
+      const n = parseInt($(id).value, 10);
+      $(id).value = Number.isFinite(n) ? String(Math.max(8, Math.min(256, n))) : String(ti.colors);
+    } else if (id === 'advTol') {
+      const f = parseFloat($(id).value);
+      $(id).value = Number.isFinite(f) ? Math.max(0.10, Math.min(1.50, f)).toFixed(2) : ti.tol.toFixed(2);
+    }
+    updateAdvSummary();
+  });
+});
+$('advMinArea').addEventListener('input', () => {
+  const minA = parseMinArea($('advMinArea').value);
+  syncMinAreaPresets(minA);
+  updateAdvSummary();
+});
+$('advMinArea').addEventListener('change', () => {
+  const minA = parseMinArea($('advMinArea').value);
+  $('advMinArea').value = formatMinArea(minA);
+  syncMinAreaPresets(minA);
+  updateAdvSummary();
+});
+document.querySelectorAll('#minAreaPresets button[data-min-area]').forEach(b => {
+  b.onclick = () => {
+    const v = parseMinArea(b.dataset.minArea);
+    $('advMinArea').value = formatMinArea(v);
+    syncMinAreaPresets(v);
+    updateAdvSummary();
+  };
+});
+syncMinAreaPresets(parseMinArea($('advMinArea').value));
+applyTierDefaultsToInputs(state.tier);
 
 document.querySelectorAll('#gradGrid button[data-grad]').forEach(b => {
   b.onclick = () => {
@@ -2258,8 +2567,20 @@ async function submitJob(reprocessId = null) {
   fd.append('auto_params', 'model');
   fd.append('preprocess_mode', state.prep);
   fd.append('gap_filler_width', $('gapFillerChk').checked ? '1.0' : '0.0');
-  if ($('advColors').value.trim()) fd.append('target_colors', $('advColors').value.trim());
-  if ($('advTol').value.trim()) fd.append('tol', $('advTol').value.trim());
+  const ti = TIER_INFO[state.tier] || TIER_INFO.high;
+  const rawC = parseInt($('advColors').value, 10);
+  const effC = Number.isFinite(rawC) ? Math.max(8, Math.min(256, rawC)) : ti.colors;
+  const rawT = parseFloat($('advTol').value);
+  const effT = Number.isFinite(rawT) ? Math.max(0.10, Math.min(1.50, rawT)) : ti.tol;
+  const effMinA = parseMinArea($('advMinArea').value);
+  $('advColors').value = String(effC);
+  $('advTol').value = effT.toFixed(2);
+  $('advMinArea').value = formatMinArea(effMinA);
+  syncMinAreaPresets(effMinA);
+  updateAdvSummary();
+  fd.append('target_colors', String(effC));
+  fd.append('tol', effT.toFixed(2));
+  fd.append('min_region_area', formatMinArea(effMinA));
   if ($('advGradRmse').value.trim()) fd.append('max_grad_rmse', $('advGradRmse').value.trim());
 
   $('runBtn').disabled = true;
@@ -2319,42 +2640,134 @@ function startPolling(jid) {
   }, 350);
 }
 
-// Stage rendering & viewport interaction (true width/height scaling so SVG re-rasterizes razor-sharp at 400%+)
+// Stage rendering & viewport interaction:
+// - At <=105% zoom: uses native-res resvg lossless PNG (/file/{id}/png?scale=1) for instant 120fps drag on 10k+ path SVGs
+// - Above 105% zoom: seamlessly upgrades to true infinite-resolution vector SVG (/file/{id}/svg) without flicker
+// - Split curtain uses dual-inverse GPU translate3d layers (0 layout, 0 clip-path SVG re-rasterization)
+let stageDispW = 800;
+let stageDispH = 800;
+let svgUpgradeTimer = null;
+let svgUpgradeSeq = 0;
+
+function setImgSrcIfChanged(imgEl, url) {
+  if (!url) return;
+  if (imgEl.dataset.srcUrl === url) return;
+  imgEl.dataset.srcUrl = url;
+  imgEl.src = url;
+}
+
+function getPreferredVectorUrl(rec, forceHighRes = false) {
+  const jid = rec.id;
+  const svgUrl = `/file/${jid}/svg`;
+  const pngUrl = `/file/${jid}/png?scale=1`;
+  if (forceHighRes) return svgUrl;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const heavySvg = (rec.svg_kb || 0) > 1200;
+  const useFastRaster = heavySvg ? (state.zoom <= 1.05) : (state.zoom * dpr <= 1.05);
+  return useFastRaster ? pngUrl : svgUrl;
+}
+
+function scheduleVectorQualitySync(immediate = false) {
+  if (!state.activeJob || state.activeJob.status !== 'done') return;
+  if (state.view !== 'split' && state.view !== 'svg') return;
+  const rec = state.activeJob;
+  const targetUrl = getPreferredVectorUrl(rec, false);
+  const targetImg = state.view === 'split' ? $('imgTop') : $('imgBase');
+  if (targetImg.dataset.srcUrl === targetUrl) return;
+
+  if (svgUpgradeTimer) clearTimeout(svgUpgradeTimer);
+  const runSwap = () => {
+    svgUpgradeTimer = null;
+    if (!state.activeJob || state.activeJob.id !== rec.id) return;
+    const desired = getPreferredVectorUrl(rec, false);
+    const imgEl = state.view === 'split' ? $('imgTop') : $('imgBase');
+    if (imgEl.dataset.srcUrl === desired) return;
+    // Swap smoothly after offscreen decode so complex SVGs never flash blank
+    if (desired.endsWith('/svg')) {
+      const seq = ++svgUpgradeSeq;
+      const pre = new Image();
+      const commit = () => {
+        if (seq !== svgUpgradeSeq || !state.activeJob || state.activeJob.id !== rec.id) return;
+        const curEl = state.view === 'split' ? $('imgTop') : $('imgBase');
+        if (getPreferredVectorUrl(rec, false) === desired) {
+          setImgSrcIfChanged(curEl, desired);
+        }
+      };
+      pre.onload = () => {
+        if (pre.decode) pre.decode().then(commit, commit);
+        else commit();
+      };
+      pre.src = desired;
+    } else {
+      setImgSrcIfChanged(imgEl, desired);
+    }
+  };
+  if (immediate || !targetUrl.endsWith('/svg')) {
+    runSwap();
+  } else {
+    svgUpgradeTimer = setTimeout(runSwap, 110);
+  }
+}
+
 function updateZoomReadout() {
   $('zoom100Btn').textContent = `${Math.round(state.zoom * 100)}%`;
 }
 
-function updateCanvasTransform() {
+// GPU-only pan update (no width/height/layout writes)
+function updatePanVisual() {
+  $('canvasWrap').style.transform = `translate3d(${Math.round(state.panX)}px, ${Math.round(state.panY)}px, 0)`;
+}
+
+// GPU-only dual-inverse translate3d split curtain (zero clip-path SVG re-rasterization)
+function updateCurtainVisual() {
+  const dispW = stageDispW;
+  const layerBase = $('layerBase');
+  const layerOverlay = $('layerOverlay');
+  const imgBase = $('imgBase');
+  const imgTop = $('imgTop');
+  const curtainLine = $('curtainLine');
+
+  if (state.view === 'split') {
+    const cx = Math.max(2, Math.min(dispW - 2, Math.round(dispW * state.curtain)));
+    const rem = dispW - cx;
+    layerOverlay.hidden = false;
+    curtainLine.hidden = false;
+    layerBase.style.transform = `translate3d(${-rem}px, 0, 0)`;
+    imgBase.style.transform = `translate3d(${rem}px, 0, 0)`;
+    layerOverlay.style.transform = `translate3d(${cx}px, 0, 0)`;
+    imgTop.style.transform = `translate3d(${-cx}px, 0, 0)`;
+    curtainLine.style.transform = `translate3d(${cx - 1}px, 0, 0)`;
+    $('badgeLeft').hidden = false;
+    $('badgeRight').hidden = false;
+  } else {
+    layerBase.style.transform = 'translate3d(0, 0, 0)';
+    imgBase.style.transform = 'translate3d(0, 0, 0)';
+    layerOverlay.hidden = true;
+    curtainLine.hidden = true;
+    $('badgeLeft').hidden = true;
+    $('badgeRight').hidden = true;
+  }
+}
+
+function updateCanvasTransform(immediateQuality = false) {
   const wrap = $('canvasWrap');
   const baseW = state.imgW || $('imgBase').naturalWidth || 800;
   const baseH = state.imgH || $('imgBase').naturalHeight || 800;
   const dispW = Math.max(16, Math.round(baseW * state.zoom));
   const dispH = Math.max(16, Math.round(baseH * state.zoom));
+  stageDispW = dispW;
+  stageDispH = dispH;
+
   wrap.style.width = dispW + 'px';
   wrap.style.height = dispH + 'px';
   $('imgBase').style.width = dispW + 'px';
   $('imgBase').style.height = dispH + 'px';
   $('imgTop').style.width = dispW + 'px';
   $('imgTop').style.height = dispH + 'px';
-  wrap.style.transform = `translate(${Math.round(state.panX)}px, ${Math.round(state.panY)}px)`;
+  updatePanVisual();
   updateZoomReadout();
-
-  const cx = dispW * state.curtain;
-  if (state.view === 'split') {
-    $('layerOverlay').hidden = false;
-    $('curtainLine').hidden = false;
-    $('imgBase').style.clipPath = `inset(0 ${(1 - state.curtain) * 100}% 0 0)`;
-    $('layerOverlay').style.clipPath = `inset(0 0 0 ${state.curtain * 100}%)`;
-    $('curtainLine').style.left = `${cx}px`;
-    $('badgeLeft').hidden = false;
-    $('badgeRight').hidden = false;
-  } else {
-    $('imgBase').style.clipPath = '';
-    $('layerOverlay').hidden = true;
-    $('curtainLine').hidden = true;
-    $('badgeLeft').hidden = true;
-    $('badgeRight').hidden = true;
-  }
+  updateCurtainVisual();
+  scheduleVectorQualitySync(immediateQuality);
 }
 
 function fitToViewport() {
@@ -2370,7 +2783,7 @@ function fitToViewport() {
   state.panX = 0;
   state.panY = -14;
   state.userTransformed = false;
-  updateCanvasTransform();
+  updateCanvasTransform(false);
 }
 
 // Recover dimensions & refit cleanly if image finishes loading after initial layout
@@ -2408,40 +2821,42 @@ function setViewMode(mode) {
 
 function applyViewMode() {
   if (!state.activeJob || state.activeJob.status !== 'done') return;
-  const jid = state.activeJob.id;
-  const ts = Date.now();
+  const rec = state.activeJob;
+  const jid = rec.id;
   const srcUrl = `/file/${jid}/source`;
-  const svgUrl = `/file/${jid}/svg?t=${ts}`;
-  const wireUrl = `/file/${jid}/svg?mode=wireframe&t=${ts}`;
+  const vecUrl = getPreferredVectorUrl(rec, false);
+  const wireUrl = `/file/${jid}/svg?mode=wireframe`;
 
   $('emptyStage').hidden = true;
   $('canvasWrap').hidden = false;
 
   if (state.view === 'split') {
-    $('imgBase').src = srcUrl;
-    $('imgTop').src = svgUrl;
+    setImgSrcIfChanged($('imgBase'), srcUrl);
+    setImgSrcIfChanged($('imgTop'), vecUrl);
     $('badgeLeft').textContent = '原图';
-    $('badgeRight').textContent = state.activeJob.params?.gradient_mode === 'svg_gradient' ? 'SVG 矢量渐变' : '纯平涂渐变 · Lumina';
+    $('badgeRight').textContent = rec.params?.gradient_mode === 'svg_gradient' ? 'SVG 矢量渐变' : '纯平涂渐变 · Lumina';
   } else if (state.view === 'svg') {
-    $('imgBase').src = svgUrl;
+    setImgSrcIfChanged($('imgBase'), vecUrl);
   } else if (state.view === 'wireframe') {
-    $('imgBase').src = wireUrl;
+    setImgSrcIfChanged($('imgBase'), wireUrl);
   } else {
-    $('imgBase').src = srcUrl;
+    setImgSrcIfChanged($('imgBase'), srcUrl);
   }
-  updateCanvasTransform();
+  updateCanvasTransform(false);
 }
 
 function updateDocumentHeader(rec) {
   if (!rec) {
     $('docTitle').textContent = 'Subpixel-Vec Studio';
-    $('docSub').textContent = 'Lumina-IMTVec · 纯平涂亚像素矢量重构';
+    $('docSub').textContent = '纯平涂亚像素矢量重构 · Lumina Studio 原生适配';
     return;
   }
   $('docTitle').textContent = rec.filename || rec.id;
   const tk = rec.params?.color_tier || 'high';
   const dim = (rec.width && rec.height) ? `${rec.width} × ${rec.height} px` : 'Lumina-IMTVec';
-  $('docSub').textContent = `${dim} · ${TIER_INFO[tk]?.label || tk}档 · 纯平涂`;
+  const minAreaRec = Number(rec.params?.min_region_area) || 0;
+  const minAreaPart = minAreaRec > 0 ? ` · ≥${formatMinArea(minAreaRec)}px²` : '';
+  $('docSub').textContent = `${dim} · ${TIER_INFO[tk]?.label || tk}档 · 纯平涂${minAreaPart}`;
 }
 
 function loadJobIntoStage(rec) {
@@ -2455,13 +2870,9 @@ function loadJobIntoStage(rec) {
     state.imgW = rec.width || 0;
     state.imgH = rec.height || 0;
     state.userTransformed = false;
-    $('imgBase').style.width = state.imgW ? state.imgW + 'px' : 'auto';
-    $('imgBase').style.height = state.imgH ? state.imgH + 'px' : 'auto';
-    $('imgTop').style.width = state.imgW ? state.imgW + 'px' : 'auto';
-    $('imgTop').style.height = state.imgH ? state.imgH + 'px' : 'auto';
-
-    applyViewMode();
+    // Compute fit zoom FIRST so applyViewMode selects fast native-res raster vs high-zoom vector immediately
     fitToViewport();
+    applyViewMode();
     requestAnimationFrame(() => fitToViewport());
 
     // Populate all 8 telemetry metric IDs + HUD pill summary
@@ -2470,13 +2881,23 @@ function loadJobIntoStage(rec) {
     const tk = rec.params?.color_tier || 'high';
     const cc = rec.cmd_counts || {};
 
+    const minAreaRec = Number(rec.params?.min_region_area) || 0;
+    const minAreaTag = minAreaRec > 0 ? `≥${formatMinArea(minAreaRec)}px²` : '';
+
     $('mPsnr').textContent = psnrStr;
-    $('mReg').textContent = rec.n_regions ?? '—';
+    $('mReg').textContent = rec.n_regions != null
+      ? (minAreaTag ? `${rec.n_regions} (${minAreaTag})` : String(rec.n_regions))
+      : '—';
     $('mChain').textContent = rec.n_chains ?? '—';
     $('mCol').textContent = `${rec.n_colors ?? '—'} (${TIER_INFO[tk]?.label || tk})`;
-    $('mGrad').textContent = rec.params?.gradient_mode === 'svg_gradient'
-      ? `${rec.n_linear_grads || 0} / ${rec.n_radial_grads || 0}`
-      : '纯平涂 (Lumina)';
+    const mGradEl = $('mGrad');
+    if (rec.params?.gradient_mode === 'svg_gradient') {
+      mGradEl.textContent = `${rec.n_linear_grads || 0} / ${rec.n_radial_grads || 0}`;
+      mGradEl.title = 'SVG 线性/径向渐变数量';
+    } else {
+      mGradEl.textContent = '纯平涂 (Lumina)';
+      mGradEl.title = 'V5 骨架 + S-CIELAB 通用平涂管线';
+    }
     $('mCmd').textContent = `${cc.L || 0} / ${cc.A || 0} / ${cc.Q || 0} / ${cc.C || 0}`;
     $('mSize').textContent = rec.svg_kb ? `${rec.svg_kb >= 1024 ? (rec.svg_kb / 1024).toFixed(2) + ' MB' : rec.svg_kb + ' KB'}` : '—';
     $('mTime').textContent = timeStr;
@@ -2516,12 +2937,15 @@ document.querySelectorAll('#bgGroup button[data-bg]').forEach(b => {
   };
 });
 
-// Zoom, Pan & Split Curtain Drag
-$('zoomInBtn').onclick = () => { state.userTransformed = true; state.zoom = Math.min(16, state.zoom * 1.3); updateCanvasTransform(); };
-$('zoomOutBtn').onclick = () => { state.userTransformed = true; state.zoom = Math.max(0.15, state.zoom / 1.3); updateCanvasTransform(); };
+// Zoom, Pan & Split Curtain Drag (rAF-throttled GPU-only transforms + native drag blocked)
+$('zoomInBtn').onclick = () => { state.userTransformed = true; state.zoom = Math.min(16, state.zoom * 1.3); updateCanvasTransform(false); };
+$('zoomOutBtn').onclick = () => { state.userTransformed = true; state.zoom = Math.max(0.15, state.zoom / 1.3); updateCanvasTransform(false); };
 $('zoomFitBtn').onclick = () => fitToViewport();
-$('zoom100Btn').onclick = () => { state.userTransformed = true; state.zoom = 1.0; state.panX = 0; state.panY = 0; updateCanvasTransform(); };
-$('zoom400Btn').onclick = () => { state.userTransformed = true; state.zoom = 4.0; updateCanvasTransform(); };
+$('zoom100Btn').onclick = () => { state.userTransformed = true; state.zoom = 1.0; state.panX = 0; state.panY = 0; updateCanvasTransform(true); };
+$('zoom400Btn').onclick = () => { state.userTransformed = true; state.zoom = 4.0; updateCanvasTransform(true); };
+
+// Block browser native image drag ghosts anywhere inside the stage viewport
+vp.addEventListener('dragstart', e => e.preventDefault());
 
 vp.addEventListener('wheel', e => {
   if (!state.activeJob) return;
@@ -2529,39 +2953,72 @@ vp.addEventListener('wheel', e => {
   state.userTransformed = true;
   const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
   state.zoom = Math.max(0.15, Math.min(16, state.zoom * factor));
-  updateCanvasTransform();
+  updateCanvasTransform(false);
 }, { passive: false });
 
 let dragMode = null, startX = 0, startY = 0, startPanX = 0, startPanY = 0;
+let curtainRect = null;
+let dragRaf = 0;
+
+function flushDragFrame() {
+  dragRaf = 0;
+  if (dragMode === 'pan') {
+    updatePanVisual();
+  } else if (dragMode === 'curtain') {
+    updateCurtainVisual();
+  }
+}
+
 $('curtainLine').addEventListener('pointerdown', e => {
+  if (e.button !== 0 && e.pointerType === 'mouse') return;
+  e.preventDefault();
   e.stopPropagation();
   dragMode = 'curtain';
-  $('curtainLine').setPointerCapture(e.pointerId);
+  curtainRect = $('canvasWrap').getBoundingClientRect();
+  $('curtainLine').classList.add('dragging');
+  try { $('curtainLine').setPointerCapture(e.pointerId); } catch (_) {}
 });
+
 vp.addEventListener('pointerdown', e => {
+  if (e.button !== 0 && e.pointerType === 'mouse') return;
   if (e.target.closest('#hudAnchor') || e.target.closest('#toastBar') || e.target.closest('#emptyStage')) return;
   if (!state.activeJob || dragMode === 'curtain') return;
+  e.preventDefault();
   dragMode = 'pan';
   state.userTransformed = true;
   startX = e.clientX; startY = e.clientY;
   startPanX = state.panX; startPanY = state.panY;
   vp.classList.add('dragging');
+  try { vp.setPointerCapture(e.pointerId); } catch (_) {}
 });
+
 window.addEventListener('pointermove', e => {
+  if (!dragMode) return;
   if (dragMode === 'pan') {
     state.panX = startPanX + (e.clientX - startX);
     state.panY = startPanY + (e.clientY - startY);
-    updateCanvasTransform();
+    if (!dragRaf) dragRaf = requestAnimationFrame(flushDragFrame);
   } else if (dragMode === 'curtain') {
-    const rect = $('canvasWrap').getBoundingClientRect();
-    state.curtain = Math.max(0.02, Math.min(0.98, (e.clientX - rect.left) / Math.max(rect.width, 1)));
-    updateCanvasTransform();
+    const rect = curtainRect || $('canvasWrap').getBoundingClientRect();
+    state.curtain = Math.max(0.01, Math.min(0.99, (e.clientX - rect.left) / Math.max(rect.width, 1)));
+    if (!dragRaf) dragRaf = requestAnimationFrame(flushDragFrame);
   }
 });
-window.addEventListener('pointerup', () => {
+
+function endPointerDrag() {
+  if (!dragMode) return;
+  if (dragRaf) {
+    cancelAnimationFrame(dragRaf);
+    flushDragFrame();
+  }
   dragMode = null;
+  curtainRect = null;
   vp.classList.remove('dragging');
-});
+  $('curtainLine').classList.remove('dragging');
+}
+window.addEventListener('pointerup', endPointerDrag);
+window.addEventListener('pointercancel', endPointerDrag);
+window.addEventListener('blur', endPointerDrag);
 
 // macOS-style desktop keyboard shortcuts
 window.addEventListener('keydown', e => {
@@ -2622,7 +3079,9 @@ function resetStageToEmpty() {
   $('badgeLeft').hidden = true;
   $('badgeRight').hidden = true;
   $('imgBase').removeAttribute('src');
+  $('imgBase').dataset.srcUrl = '';
   $('imgTop').removeAttribute('src');
+  $('imgTop').dataset.srcUrl = '';
   updateDocumentHeader(null);
   ['mPsnr', 'mReg', 'mChain', 'mCol', 'mGrad', 'mCmd', 'mSize', 'mTime'].forEach(id => { $(id).textContent = '—'; });
   $('hudSummary').textContent = '指标详情';
@@ -2720,6 +3179,7 @@ async function refreshHistory() {
       const thumbWrap = document.createElement('div');
       thumbWrap.className = 'hist-thumb-wrap';
       const img = document.createElement('img');
+      img.draggable = false;
       img.src = jid ? `/file/${encodeURIComponent(jid)}/thumb` : '';
       img.alt = '';
       img.onerror = () => {
@@ -2737,8 +3197,10 @@ async function refreshHistory() {
       subEl.className = 'hist-sub';
       const tk = rec.params?.color_tier || 'high';
       const gm = rec.params?.gradient_mode === 'svg_gradient' ? 'SVG渐变' : '纯平涂';
+      const minAreaRec = Number(rec.params?.min_region_area) || 0;
+      const subMid = minAreaRec > 0 ? `≥${formatMinArea(minAreaRec)}px²` : gm;
       subEl.textContent = rec.status === 'done'
-        ? `${TIER_INFO[tk]?.label || tk} · ${gm} · ${rec.psnr_db || '—'}dB`
+        ? `${TIER_INFO[tk]?.label || tk} · ${subMid} · ${rec.psnr_db || '—'}dB`
         : (rec.status === 'error' ? '未完成 · 可重算或删除' : '处理中...');
       meta.appendChild(nameEl);
       meta.appendChild(subEl);

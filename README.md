@@ -1,8 +1,8 @@
-# Lumina-IMTVec · Subpixel-Vec (v3.1.0)
+# Lumina-IMTVec · Subpixel-Vec (v3.1.1)
 
-**Lumina-IMTVec v3.1.0**（下级工程：`Lumina-Subpixel-Vec`）是面向动漫插画、平涂立绘与 **Lumina Layer Studio（3D 多色浮雕/透光片）** 深度适配的**亚像素共享边界平面矢量化引擎**。
+**Lumina-IMTVec v3.1.1**（下级工程：`Lumina-Subpixel-Vec`）是面向动漫插画、平涂立绘与 **Lumina Layer Studio（3D 多色浮雕/透光片）** 深度适配的**亚像素共享边界平面矢量化引擎**。
 
-v3.1.0 升级为 **V5 双阶段线条骨架神经网络 (`line_boundary_v5.onnx` + `line_refiner_v5_stage2.onnx`) + 轻量级自适应元参数 ONNX 预测器 (`meta_param_predictor.onnx`, `1.37 KB`) + Real-CUGAN 包浆修复预处理**，默认输出**纯平涂渐变分阶、顶层零 `<g>` 扁平共享边界 SVG**，兼顾浏览器无缝显示与 Lumina Studio 原生极速转换。
+v3.1.1 基于 **V5 双阶段线条骨架神经网络 (`line_boundary_v5.onnx` + `line_refiner_v5_stage2.onnx`) + 轻量级自适应元参数 ONNX 预测器 (`meta_param_predictor.onnx`, `1.37 KB`) + Real-CUGAN 包浆修复预处理**，将抗珠串、细颈线缝合与最小线宽保护整合为**四档一致的统一通用线条管线**，新增可配置**最小区块合并 (`min_region_area`)**、**全档位严格色数上限 + `O(M²)` 增量堆调色板合并**，并全面重构为 **Apple HIG macOS 创意工作室 WebUI**，默认输出**纯平涂渐变分阶、顶层零 `<g>` 扁平共享边界 SVG**，兼顾浏览器无缝显示与 Lumina Studio 原生极速转换。
 
 ---
 
@@ -25,8 +25,8 @@ v3.1.0 升级为 **V5 双阶段线条骨架神经网络 (`line_boundary_v5.onnx`
 - **双轨架构：便携 x86-64 C++17 底层加速 + 100% 保留纯 Python 参考实现**
   - 内置零外部依赖、零 AVX 兼容风险的便携 `x86_64` C++17 加速库（`core/_subpixel_accel_cpp.dll`，仅依赖 Windows 系统 UCRT），覆盖扩散、AA 去混、F1 原子面生长、RAG 邻接、S-CIELAB Mumford-Shah 合并、平面拓扑图平滑与批量 `L/A/Q/C` 拟合 7 个稳定底层内核；全尺寸 `896×1344` 动漫海报耗时从 `~75s` 降至 **`~25.7s`**（与纯 Python 渲染一致性 `46.25 dB`）；
   - 所有算法模块完整保留纯 Python 参考代码，后续迭代可随时通过环境变量 `LUMINA_DISABLE_CPP=1` 或 `LIMTVEC_DISABLE_CPP=1` 一键切换纯 Python 模式进行调试与对比验证。
-- **现代 WebUI + CLI**
-  - 支持拖拽 / `Ctrl+V` 粘贴上传、真 400%+ 矢量重栅格化缩放、拉帘对比、共享拓扑线框视图、可靠的历史记录管理与多源回退的非阻塞 GitHub 更新提醒。
+- **Apple HIG 现代 WebUI + CLI**
+  - 支持拖拽 / `Ctrl+V` 粘贴上传、GPU 零重绘拉帘对比与真 400%+ 矢量无闪烁缩放、共享拓扑线框视图、可配置「最小区块合并 (px²)」与 `自动 (0)/4/8/20` 快捷预设、可靠的历史记录管理与非阻塞 GitHub 更新提醒。
 
 ---
 

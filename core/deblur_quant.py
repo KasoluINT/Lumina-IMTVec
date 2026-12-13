@@ -23,8 +23,10 @@ from skimage.measure import label as sk_label
 from .atomic_faces import grow_atomic_faces_2x
 from .cavity_color import srgb_to_toe_oklab
 from .inverse_color import consolidate_palette_jnd, solve_inverse_psf_colors_2x
+from .jnd_color import ciede2000_scalar
 from .line_skeleton import extract_cnn_line_skeleton_2x
 from .perceptual_merge import (
+    _extract_rag_and_perim,
     absorb_dark_glow_clouds_2x,
     absorb_same_hue_shadow_terminator_rims_2x,
     clean_micro_islands_and_specks_2x,
@@ -40,6 +42,14 @@ from .perceptual_merge import (
     stabilize_rim_chains_2x,
     split_aa_slivers_energy_2x,
     unify_same_stroke_colors_2x,
+)
+from .scielab import rgb_to_mesopic_cielab
+from .stroke_integrity import (
+    clean_stroke_crosstalk_smudges_2x,
+    enforce_min_stroke_width_2x,
+    merge_non_stroke_fills_2x,
+    unify_bleached_bead_chains_2x,
+    unify_colinear_stroke_segments_2x,
 )
 
 
@@ -318,6 +328,7 @@ def _enforce_gradient_step_cap_2x(
     stroke_body_2x: np.ndarray | None = None,
     max_grad_steps: int = 8,
     allow_subdivide: bool = False,
+    exact_target_colors: int | None = None,
     jnd_base: float = 3.0,
     pal_merge_jnd: float = 2.8,
     a_ricco: float = 16.0,
@@ -353,9 +364,25 @@ def _enforce_gradient_step_cap_2x(
     seam_b = (bnd_sum / np.maximum(cnt, 1)).astype(np.float32)
 
     areas = np.bincount(reg_2x.ravel(), minlength=n_reg).astype(np.int64)
+    perim = np.bincount(ea, weights=cnt, minlength=n_reg) + np.bincount(eb, weights=cnt, minlength=n_reg)
+    perim += np.bincount(reg_2x[0, :].ravel(), minlength=n_reg)
+    perim += np.bincount(reg_2x[-1, :].ravel(), minlength=n_reg)
+    perim += np.bincount(reg_2x[:, 0].ravel(), minlength=n_reg)
+    perim += np.bincount(reg_2x[:, -1].ravel(), minlength=n_reg)
+    r_m = (2.0 * areas.astype(np.float64)) / np.maximum(perim.astype(np.float64), 1.0)
     mean_ic = (
         (np.bincount(reg_2x.ravel(), weights=ic_2x.ravel(), minlength=n_reg) / np.maximum(areas, 1))
         if ic_2x is not None
+        else None
+    )
+    mean_skel = (
+        (np.bincount(reg_2x.ravel(), weights=skel_2x.ravel(), minlength=n_reg) / np.maximum(areas, 1))
+        if skel_2x is not None
+        else None
+    )
+    mean_sb = (
+        (np.bincount(reg_2x.ravel(), weights=stroke_body_2x.ravel(), minlength=n_reg) / np.maximum(areas, 1))
+        if stroke_body_2x is not None
         else None
     )
 
@@ -363,7 +390,7 @@ def _enforce_gradient_step_cap_2x(
     lb = pal_plabs[reg_pal[eb]]
     de = np.sqrt((la[:, 0] - lb[:, 0]) ** 2 + 4.0 * ((la[:, 1] - lb[:, 1]) ** 2 + (la[:, 2] - lb[:, 2]) ** 2))
 
-    # Build V4-interior smooth gradient domains via Union-Find over soft seams only (excluding V4 dark ridges)
+    # Build V4-interior smooth gradient domains via Union-Find over soft seams only (excluding V5 strokes/ridges)
     dom_par = list(range(n_reg))
 
     def _dfind(x: int) -> int:
@@ -372,9 +399,11 @@ def _enforce_gradient_step_cap_2x(
             x = dom_par[x]
         return x
 
-    soft_mask = (seam_b < 0.20) & (de < 0.22)
+    soft_mask = (seam_b < 0.20) & (de < 0.22) & (r_m[ea] >= 2.2) & (r_m[eb] >= 2.2)
     if mean_ic is not None:
         soft_mask &= (mean_ic[ea] < 0.24) & (mean_ic[eb] < 0.24)
+    if mean_skel is not None:
+        soft_mask &= (mean_skel[ea] < 0.14) & (mean_skel[eb] < 0.14)
     soft_edges: list[tuple[int, int]] = []
     for a, b in zip(ea[soft_mask].tolist(), eb[soft_mask].tolist()):
         soft_edges.append((a, b))
@@ -495,35 +524,75 @@ def _enforce_gradient_step_cap_2x(
         h2_u, w2_u = reg_2x.shape
         pal_grid_u = reg_pal[reg_2x].copy()
         changed_u = False
+        erode_k = np.ones((7, 7), dtype=np.uint8)
         for _, members in dom_members.items():
             tot_a = sum(int(areas[r]) for r in members)
             if tot_a < 4500 or len(members) >= max_grad_steps:
                 continue
+            # Never subdivide thin strokes, lineart networks, or near-black ink into fake gradient bands
+            if len(members) == 1:
+                r0 = members[0]
+                if r_m[r0] < 5.0:
+                    continue
+                if max(pal_list[int(reg_pal[r0])]) <= 44:
+                    continue
+            if mean_ic is not None:
+                dom_ic = sum(float(mean_ic[r]) * int(areas[r]) for r in members) / float(tot_a)
+                if dom_ic >= 0.16:
+                    continue
+            if mean_skel is not None:
+                dom_sk = sum(float(mean_skel[r]) * int(areas[r]) for r in members) / float(tot_a)
+                if dom_sk >= 0.08:
+                    continue
+            if mean_sb is not None:
+                dom_sb = sum(float(mean_sb[r]) * int(areas[r]) for r in members) / float(tot_a)
+                if dom_sb >= 0.22:
+                    continue
+
             dom_mask = np.isin(reg_2x, members)
             ys, xs = np.nonzero(dom_mask)
             if len(ys) < 4000:
                 continue
-            pix = sr_smooth_2x[ys, xs].astype(np.float64)
-            cur_rgb_arr = np.asarray(pal_list, dtype=np.float64)[pal_grid_u[ys, xs]]
-            if float(np.sqrt(np.mean((pix - cur_rgb_arr) ** 2))) < 2.6:
-                continue
-            mu = np.mean(pix, axis=0)
-            dc = pix - mu[None, :]
-            _, eigvecs = np.linalg.eigh((dc.T @ dc) / float(len(pix)))
-            proj = (dc @ eigvecs[:, 2]).astype(np.float32)
 
-            # Spatially smooth scalar projection strictly inside domain bbox via normalized Gaussian
-            # convolution so pure flat-color gradient bands form silky contour ribbons (zero grain blotches!)
+            # Measure gradient energy strictly inside the 3-subpx eroded interior (ignoring AA border shoulders
+            # so pure flat cel-shaded fills are never sliced into false concentric halos on Ultra!)
             y0, y1 = int(ys.min()), int(ys.max()) + 1
             x0, x1 = int(xs.min()), int(xs.max()) + 1
+            py0, py1 = max(0, y0 - 3), min(h2_u, y1 + 3)
+            px0, px1 = max(0, x0 - 3), min(w2_u, x1 + 3)
+            m_pad = dom_mask[py0:py1, px0:px1].astype(np.uint8)
+            m_er_pad = cv2.erode(m_pad, erode_k, borderType=cv2.BORDER_REPLICATE)
+            m_int_loc = (m_er_pad[y0 - py0 : y1 - py0, x0 - px0 : x1 - px0] > 0) & (
+                bnd_2x[y0:y1, x0:x1] < 0.16
+            )
+            int_in_dom = m_int_loc[ys - y0, xs - x0]
+            if int(int_in_dom.sum()) < 2500:
+                continue
+
+            pix = sr_smooth_2x[ys, xs].astype(np.float64)
+            cur_rgb_arr = np.asarray(pal_list, dtype=np.float64)[pal_grid_u[ys, xs]]
+            pix_int = pix[int_in_dom]
+            cur_int = cur_rgb_arr[int_in_dom]
+            if float(np.sqrt(np.mean((pix_int - cur_int) ** 2))) < 2.6:
+                continue
+
+            mu = np.mean(pix_int, axis=0)
+            dc_int = pix_int - mu[None, :]
+            _, eigvecs = np.linalg.eigh((dc_int.T @ dc_int) / float(len(pix_int)))
+            proj = ((pix - mu[None, :]) @ eigvecs[:, 2]).astype(np.float32)
+
+            # Spatially smooth scalar projection strictly inside domain bbox via normalized Gaussian
+            # convolution (preferring clean interior samples to eliminate AA border contamination).
             m_loc = dom_mask[y0:y1, x0:x1].astype(np.float32)
+            w_loc = np.where(m_int_loc, 1.0, 0.15 * m_loc).astype(np.float32)
             p_loc = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
             p_loc[ys - y0, xs - x0] = proj
-            num_s = cv2.GaussianBlur(p_loc * m_loc, (0, 0), sigmaX=4.5, sigmaY=4.5, borderType=cv2.BORDER_REPLICATE)
-            den_s = cv2.GaussianBlur(m_loc, (0, 0), sigmaX=4.5, sigmaY=4.5, borderType=cv2.BORDER_REPLICATE)
+            num_s = cv2.GaussianBlur(p_loc * w_loc, (0, 0), sigmaX=4.5, sigmaY=4.5, borderType=cv2.BORDER_REPLICATE)
+            den_s = cv2.GaussianBlur(w_loc, (0, 0), sigmaX=4.5, sigmaY=4.5, borderType=cv2.BORDER_REPLICATE)
             proj_s = (num_s / np.maximum(den_s, 1e-6))[ys - y0, xs - x0]
 
-            p_lo, p_hi = float(np.percentile(proj_s, 0.5)), float(np.percentile(proj_s, 99.5))
+            p_lo = float(np.percentile(proj_s[int_in_dom], 1.0))
+            p_hi = float(np.percentile(proj_s[int_in_dom], 99.0))
             span = p_hi - p_lo
             if span < 12.0:
                 continue
@@ -549,27 +618,34 @@ def _enforce_gradient_step_cap_2x(
 
             bin_to_pid = np.zeros(k_target, dtype=np.int32)
             for b_i in np.unique(bins).tolist():
-                m_c = np.clip(np.rint(np.mean(pix[bins == b_i], axis=0)), 0, 255).astype(np.uint8)
+                bm_int = (bins == b_i) & int_in_dom
+                src_pix = pix[bm_int] if int(bm_int.sum()) >= 32 else pix[bins == b_i]
+                m_c = np.clip(np.rint(np.mean(src_pix, axis=0)), 0, 255).astype(np.uint8)
                 bin_to_pid[b_i] = len(pal_list)
                 pal_list.append((int(m_c[0]), int(m_c[1]), int(m_c[2])))
             pal_grid_u[ys, xs] = bin_to_pid[bins]
             changed_u = True
 
         if changed_u:
-            cc_u = (sk_label(pal_grid_u + 1, connectivity=1) - 1).astype(np.int32)
-            cc_u, n_u = mumford_shah_scielab_merge_2x(
-                cc_u, sr_smooth_2x, bnd_2x, int(cc_u.max()) + 1,
-                ic_2x=ic_2x,
-                skel_2x=skel_2x,
-                stroke_body_2x=stroke_body_2x,
-                jnd_base=max(1.6, float(jnd_base) * 0.90),
-                a_ricco=float(a_ricco),
-                along_stroke_mult=1.0,
-                y_flare=float(y_flare),
-            )
-            frgb_u = solve_inverse_psf_colors_2x(cc_u, n_u, sr_smooth_2x, sr_smooth_2x, n_iters=0)
+            # Preserve 100% of already-solved pure de-bleeded stroke & fill colors outside subdivided smooth
+            # gradient domains, and deduplicate newly created PCA gradient swatches without re-measuring pixels.
+            reg_2x = (sk_label(pal_grid_u + 1, connectivity=1) - 1).astype(np.int32)
+            n_reg = int(reg_2x.max()) + 1
+            reg_pal = np.zeros(n_reg, dtype=np.int32)
+            reg_pal[reg_2x.ravel()] = pal_grid_u.ravel()
+            pal_arr = np.asarray(pal_list, dtype=np.uint8)
+            frgb_u = pal_arr[reg_pal]
             reg_2x, reg_pal, pal_rgbs_u, _ = consolidate_palette_jnd(
-                cc_u, n_u, frgb_u, bnd_2x=bnd_2x, pal_merge_jnd=max(1.2, float(pal_merge_jnd) * 0.90), y_flare=float(y_flare),
+                reg_2x,
+                n_reg,
+                frgb_u,
+                bnd_2x=bnd_2x,
+                pal_merge_jnd=max(1.2, float(pal_merge_jnd) * 0.90),
+                target_colors=exact_target_colors,
+                small_boost=0.35,
+                disconnected_mult=1.0,
+                enable_pass2=False,
+                y_flare=float(y_flare),
             )
             pal_list = [tuple(int(c) for c in row) for row in pal_rgbs_u.tolist()]
 
@@ -585,67 +661,173 @@ def _enforce_gradient_step_cap_2x(
     return reg_2x.astype(np.int32), reg_pal, final_hexes
 
 
-def _absorb_degenerate_specks_2x(
+def absorb_small_regions_2x(
     reg_2x: np.ndarray,
     reg_pal: np.ndarray,
     pal_hexes: list[str],
     *,
-    max_speck_area_2x: int = 2,
+    min_region_area_px: float = 0.0,
+    max_speck_area_2x: int = 4,
+    skel_2x: np.ndarray | None = None,
+    y_flare: float = 0.025,
 ) -> tuple[np.ndarray, np.ndarray, list[str]]:
-    """Absorb 1-2 subpixel (<=0.5 px^2) orphan specks that otherwise collapse to zero-area SVG loops."""
-    if max_speck_area_2x <= 0 or reg_2x.size == 0:
+    """Perceptually absorb tiny crumbs/specks into their closest larger neighboring region.
+
+    Two modes:
+    - **Smart Auto (`min_region_area_px <= 0.0`, default)**:
+      Always absorbs degenerate specks (`<= max_speck_area_2x`, default `4 subpx = 1.0 px^2`), plus
+      multi-neighbor boundary AA caps (`<= 16 subpx = 4.0 px^2`, `min_dE <= 36.0`) and low-contrast
+      1-neighbor noise blotches (`<= 16 subpx`, `dE <= 18.0`), while preserving isolated high-contrast
+      artistic dots (e.g. tiny nose dots & eye catchlights).
+    - **Explicit Hard Minimum Area (`min_region_area_px > 0.0`, in 1x `px^2`)**:
+      Iteratively merges EVERY region with `area_2x < round(4 * min_region_area_px)` into its
+      perceptually closest larger neighboring region (`CIEDE2000 - 2.0 * shared_border_ratio`) and
+      compacts unused palette entries.
+    """
+    if reg_2x.size == 0 or len(pal_hexes) == 0:
         return reg_2x, reg_pal, pal_hexes
-    n_reg = int(reg_2x.max()) + 1
-    if n_reg < 2:
-        return reg_2x, reg_pal, pal_hexes
-    areas = np.bincount(reg_2x.ravel(), minlength=n_reg)
-    small_r = (areas > 0) & (areas <= int(max_speck_area_2x))
-    if not bool(np.any(small_r)):
-        return reg_2x, reg_pal, pal_hexes
-    small_mask = small_r[reg_2x]
-    good_mask = ~small_mask
-    if not bool(np.any(good_mask)):
+    explicit = float(min_region_area_px) > 0.0
+    if not explicit and int(max_speck_area_2x) <= 0:
         return reg_2x, reg_pal, pal_hexes
 
-    out = reg_2x.copy()
-    # Strictly 4-connected neighbor absorption so no diagonal checkerboard pinches are ever created
-    for _ in range(4):
-        if not bool(np.any(small_mask)):
-            break
-        cand = np.full_like(out, -1)
-        valid = ~small_mask
-        for sy, sx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            src_y0, src_y1 = max(0, -sy), out.shape[0] - max(0, sy)
-            dst_y0, dst_y1 = max(0, sy), out.shape[0] - max(0, -sy)
-            src_x0, src_x1 = max(0, -sx), out.shape[1] - max(0, sx)
-            dst_x0, dst_x1 = max(0, sx), out.shape[1] - max(0, -sx)
-            take = (
-                small_mask[dst_y0:dst_y1, dst_x0:dst_x1]
-                & (cand[dst_y0:dst_y1, dst_x0:dst_x1] < 0)
-                & valid[src_y0:src_y1, src_x0:src_x1]
-            )
-            cand[dst_y0:dst_y1, dst_x0:dst_x1][take] = out[src_y0:src_y1, src_x0:src_x1][take]
-        filled = small_mask & (cand >= 0)
-        if not bool(np.any(filled)):
-            break
-        out[filled] = cand[filled]
-        small_mask[filled] = False
-    if bool(np.any(small_mask)):
-        _, idx_nn = ndi.distance_transform_edt(small_mask, return_indices=True)
-        out[small_mask] = out[idx_nn[0][small_mask], idx_nn[1][small_mask]]
+    hard_min_2x = max(2, int(round(4.0 * float(min_region_area_px)))) if explicit else max(0, int(max_speck_area_2x))
+    auto_crumb_max_2x = 16  # 4.0 px^2 smart boundary-crumb ceiling in Auto mode
+    max_passes = 12 if explicit else 2
 
-    # Re-index surviving regions and drop any now-unused palette entries
-    uniq_r, inv_r = np.unique(out, return_inverse=True)
-    new_reg = inv_r.reshape(reg_2x.shape).astype(np.int32)
-    new_pal = reg_pal[uniq_r].astype(np.int32)
-    used_p = np.unique(new_pal)
+    cur = reg_2x.astype(np.int32).copy()
+    cur_pal = reg_pal.astype(np.int32).copy()
+    pal_rgbs = np.array(
+        [[int(hx[1:3], 16), int(hx[3:5], 16), int(hx[5:7], 16)] for hx in pal_hexes],
+        dtype=np.float64,
+    )
+    pal_labs = rgb_to_mesopic_cielab(pal_rgbs, y_flare=float(y_flare)).astype(np.float64)
+    zeros_e = np.zeros(cur.shape, dtype=np.float32)
+    sk_flat = skel_2x.astype(np.uint8).ravel() if skel_2x is not None else None
+
+    for _ in range(max_passes):
+        n_reg = int(cur.max()) + 1
+        if n_reg < 2:
+            break
+        areas = np.bincount(cur.ravel(), minlength=n_reg).astype(np.int64)
+        cand_lim = hard_min_2x if explicit else max(hard_min_2x + 1, auto_crumb_max_2x + 1)
+        small_ids = np.nonzero((areas > 0) & (areas < cand_lim))[0]
+        if len(small_ids) == 0:
+            break
+
+        ea, eb, w_arr, _, perim_arr = _extract_rag_and_perim(cur, zeros_e, n_reg)
+        if len(ea) == 0:
+            break
+        adj: list[list[tuple[int, int]]] = [[] for _ in range(n_reg)]
+        for u, v, w_uv in zip(ea.tolist(), eb.tolist(), w_arr.tolist()):
+            adj[u].append((v, w_uv))
+            adj[v].append((u, w_uv))
+
+        sk_m = (
+            (np.bincount(cur.ravel(), weights=sk_flat, minlength=n_reg) / np.maximum(areas, 1))
+            if (sk_flat is not None and not explicit)
+            else None
+        )
+
+        # Sort smallest-first so clusters of tiny specks coalesce outward cleanly into surrounding large regions
+        small_sorted = sorted(small_ids.tolist(), key=lambda r: (int(areas[r]), r))
+        par = np.arange(n_reg, dtype=np.int32)
+        merged = False
+
+        for r in small_sorted:
+            nbs = adj[r]
+            if not nbs:
+                continue
+            ar = int(areas[r])
+            pr = float(max(int(perim_arr[r]), 1))
+            lr = pal_labs[int(cur_pal[r])]
+
+            if explicit:
+                # Prefer neighbors that already meet `hard_min_2x`, else strictly larger neighbors, else tie-break
+                pool = [(nb, w_rn) for nb, w_rn in nbs if int(areas[nb]) >= hard_min_2x]
+                if not pool:
+                    pool = [(nb, w_rn) for nb, w_rn in nbs if int(areas[nb]) > ar or (int(areas[nb]) == ar and nb < r)]
+                if not pool:
+                    continue
+                best_nb = min(
+                    pool,
+                    key=lambda t: (
+                        ciede2000_scalar(*lr, *pal_labs[int(cur_pal[t[0]])]) - 2.0 * (float(t[1]) / pr),
+                        -int(areas[t[0]]),
+                    ),
+                )[0]
+                par[r] = best_nb
+                merged = True
+            else:
+                # Smart Auto mode
+                larger_pool = [(nb, w_rn) for nb, w_rn in nbs if int(areas[nb]) > ar]
+                if not larger_pool:
+                    if ar <= hard_min_2x:
+                        larger_pool = [(nb, w_rn) for nb, w_rn in nbs if nb < r]
+                    if not larger_pool:
+                        continue
+                scored = [
+                    (
+                        ciede2000_scalar(*lr, *pal_labs[int(cur_pal[nb])]),
+                        ciede2000_scalar(*lr, *pal_labs[int(cur_pal[nb])]) - 2.0 * (float(w_rn) / pr),
+                        nb,
+                    )
+                    for nb, w_rn in larger_pool
+                ]
+                best_de, _, best_nb = min(scored, key=lambda x: (x[1], -int(areas[x[2]])))
+
+                if ar <= hard_min_2x:
+                    par[r] = best_nb
+                    merged = True
+                elif ar <= auto_crumb_max_2x:
+                    if len(nbs) == 1:
+                        # Enclosed 1-neighbor dot: absorb only low-contrast noise; preserve nose dots / eye highlights!
+                        if best_de <= 18.0:
+                            par[r] = best_nb
+                            merged = True
+                    else:
+                        max_nb_a = max(int(areas[nb]) for nb, _ in nbs)
+                        is_sk_line = sk_m is not None and float(sk_m[r]) >= 0.30 and ar > 10
+                        if max_nb_a >= 3 * ar and (not is_sk_line) and best_de <= 36.0:
+                            par[r] = best_nb
+                            merged = True
+
+        if not merged:
+            break
+
+        # Flatten Union-Find paths and rebuild connected components by palette color
+        for i in range(n_reg):
+            root = int(par[i])
+            while par[root] != root:
+                root = int(par[root])
+            par[i] = root
+        pal_grid = cur_pal[par[cur]]
+        cur = (sk_label(pal_grid + 1, connectivity=1) - 1).astype(np.int32)
+        n_new = int(cur.max()) + 1
+        cur_pal = np.zeros(n_new, dtype=np.int32)
+        cur_pal[cur.ravel()] = pal_grid.ravel()
+
+    # Compact surviving palette entries (drops orphan colors used exclusively by absorbed specks!)
+    used_p = np.unique(cur_pal)
     remap = np.full(len(pal_hexes), -1, dtype=np.int32)
     new_hexes: list[str] = []
     for ni, op in enumerate(used_p.tolist()):
         remap[op] = ni
         new_hexes.append(pal_hexes[op])
-    new_pal = remap[new_pal].astype(np.int32)
-    return new_reg, new_pal, new_hexes
+    cur_pal = remap[cur_pal].astype(np.int32)
+    return cur.astype(np.int32), cur_pal, new_hexes
+
+
+def _absorb_degenerate_specks_2x(
+    reg_2x: np.ndarray,
+    reg_pal: np.ndarray,
+    pal_hexes: list[str],
+    *,
+    max_speck_area_2x: int = 4,
+) -> tuple[np.ndarray, np.ndarray, list[str]]:
+    """Backwards-compatible wrapper around `absorb_small_regions_2x`."""
+    return absorb_small_regions_2x(
+        reg_2x, reg_pal, pal_hexes, min_region_area_px=0.0, max_speck_area_2x=int(max_speck_area_2x),
+    )
 
 
 def segment_unified_planar_2x(
@@ -665,7 +847,8 @@ def segment_unified_planar_2x(
     csf_small_gain: float = 8.0,
     y_flare: float = 0.025,
     span_mult: float = 1.45,
-    min_region_area_2x: int = 2,
+    min_region_area_2x: int = 4,
+    min_region_area_px: float = 0.0,
     adaptive_cfg=None,
 ) -> tuple[np.ndarray, np.ndarray, list[str], np.ndarray]:
     """Unified single-layer planar color partition at 2x resolution (V5 CNN Skeleton + Plan A S-CIELAB)."""
@@ -674,6 +857,14 @@ def segment_unified_planar_2x(
     eff_jb = float(jnd_base) * (float(adaptive_cfg.jnd_base_mult) if adaptive_cfg is not None else 1.0)
     eff_pal_jnd = float(pal_merge_jnd) * (float(adaptive_cfg.pal_jnd_mult) if adaptive_cfg is not None else 1.0)
     eff_a_ricco = float(a_ricco) * (float(adaptive_cfg.a_ricco_mult) if adaptive_cfg is not None else 1.0)
+    # Tier-invariant stroke/topology reference: ALL 4 tiers (`low`/`medium`/`high`/`ultra`) extract
+    # identical, unbroken, minimal-color lines at `topo_jb` (`~3.0`); `low`/`medium` then coarsen ONLY
+    # non-stroke fills via `merge_non_stroke_fills_2x`, while `ultra` refines ONLY smooth gradient fills
+    # via PCA sub-stratification (`subdivide_gradients=True`, `pal_merge_jnd=1.7`).
+    topo_jb = 3.0 * (float(adaptive_cfg.jnd_base_mult) if adaptive_cfg is not None else 1.0)
+    topo_a_ricco = 16.0 * (float(adaptive_cfg.a_ricco_mult) if adaptive_cfg is not None else 1.0)
+    base_jb = topo_jb
+    base_a_ricco = topo_a_ricco
     bnd_2x = np.ascontiguousarray(
         cv2.resize(v4.boundary.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR), dtype=np.float32
     )
@@ -712,14 +903,14 @@ def segment_unified_planar_2x(
         tau_step=0.040, tau_diam=0.036, tau_ridge_diam=0.150,
     )
 
-    # 5. Plan A Pass 1: First-Class Line + Bayesian S-CIELAB Mumford-Shah Active Merging
+    # 5. Plan A Pass 1: First-Class Line + Bayesian S-CIELAB Mumford-Shah Active Merging (tier-invariant on strokes)
     cur_fid, n_f = mumford_shah_scielab_merge_2x(
         cur_fid, sr_clean, bnd_2x, n_f,
         ic_2x=ic_2x,
         skel_2x=skel_field.skel_2x,
         stroke_body_2x=skel_field.stroke_body_2x,
-        jnd_base=eff_jb,
-        a_ricco=eff_a_ricco,
+        jnd_base=base_jb,
+        a_ricco=base_a_ricco,
         along_stroke_mult=1.0,
         y_flare=float(y_flare),
     )
@@ -727,7 +918,7 @@ def segment_unified_planar_2x(
     # 5b. Early Dark Glow Cloud Absorption BEFORE AA-sliver splitting so vivid colored rims
     # (e.g. green outline next to dark-green glow cloud) see true pure-black background instead
     # of appearing colinear between yellow fill and dark-green glow!
-    jb = eff_jb
+    jb = topo_jb
     glow_mult = float(adaptive_cfg.glow_de_mult) if adaptive_cfg is not None else 1.0
     glow_de_cap = (4.5 if jb < 2.4 else min(15.5, 13.5 + 0.8 * max(0.0, jb - 3.0))) * glow_mult
     glow_kw = (
@@ -755,7 +946,7 @@ def segment_unified_planar_2x(
         ic_2x=ic_2x,
         skel_2x=skel_field.skel_2x,
         stroke_body_2x=skel_field.stroke_body_2x,
-        jnd_base=eff_jb,
+        jnd_base=base_jb,
         y_flare=float(y_flare),
         max_passes=5,
     )
@@ -766,8 +957,8 @@ def segment_unified_planar_2x(
         ic_2x=ic_2x,
         skel_2x=skel_field.skel_2x,
         stroke_body_2x=skel_field.stroke_body_2x,
-        jnd_base=eff_jb,
-        a_ricco=eff_a_ricco,
+        jnd_base=base_jb,
+        a_ricco=base_a_ricco,
         along_stroke_mult=1.0,
         y_flare=float(y_flare),
     )
@@ -791,7 +982,7 @@ def segment_unified_planar_2x(
         ic_2x=ic_2x,
         skel_2x=skel_field.skel_2x,
         stroke_body_2x=skel_field.stroke_body_2x,
-        jnd_base=eff_jb,
+        jnd_base=base_jb,
         y_flare=float(y_flare),
         max_passes=2,
     )
@@ -800,30 +991,32 @@ def segment_unified_planar_2x(
         ic_2x=ic_2x,
         skel_2x=skel_field.skel_2x,
         stroke_body_2x=skel_field.stroke_body_2x,
-        jnd_base=eff_jb,
-        a_ricco=eff_a_ricco,
+        jnd_base=base_jb,
+        a_ricco=base_a_ricco,
         along_stroke_mult=1.0,
         y_flare=float(y_flare),
     )
+    # Tier-invariant stroke color simplification: ALWAYS runs at full `topo_jb` unification strength across
+    # low/medium/high/ultra so thin lines keep the fewest, cleanest colors regardless of target_colors!
     band_mult = float(adaptive_cfg.band_de_mult) if adaptive_cfg is not None else 1.0
     stroke_mult = float(adaptive_cfg.stroke_de_mult) if adaptive_cfg is not None else 1.0
-    band_de_cap = (8.5 if jb < 2.4 else min(17.5, 16.0 + 1.0 * max(0.0, jb - 3.0))) * band_mult
+    band_de_cap = min(17.5, 16.0 + 1.0 * max(0.0, topo_jb - 3.0)) * band_mult
     cur_fid, n_f = merge_parallel_optical_split_bands_2x(
         cur_fid, n_f, sr_clean, bnd_2x, skel_field.stroke_body_2x,
         max_band_de=band_de_cap,
-        max_hue_deg=24.0 if jb < 2.4 else 32.0,
+        max_hue_deg=32.0,
         max_band_r=2.3,
         max_band_area=2400,
         max_passes=2,
         y_flare=float(y_flare),
     )
-    stroke_de_cap = min(18.0, max(12.0, 16.0 + 5.0 * min(0.0, jb - 3.0) + 1.5 * max(0.0, jb - 3.0))) * stroke_mult
-    stroke_hue_cap = 18.0 if jb < 2.4 else 22.0
+    stroke_de_cap = min(18.0, max(14.5, 16.0 + 1.5 * max(0.0, topo_jb - 3.0))) * stroke_mult
+    stroke_hue_cap = 22.0
     cur_fid, n_f = unify_same_stroke_colors_2x(
         cur_fid, n_f, sr_clean, bnd_2x, skel_field.skel_2x, skel_field.stroke_body_2x,
         max_stroke_de=stroke_de_cap,
         max_hue_deg=stroke_hue_cap,
-        min_shared_flank_cov=0.64 if jb < 2.4 else 0.58,
+        min_shared_flank_cov=0.58,
         max_frag_area=int(adaptive_cfg.stroke_max_frag_area) if adaptive_cfg is not None else 600,
         max_passes=2,
         y_flare=float(y_flare),
@@ -836,11 +1029,27 @@ def segment_unified_planar_2x(
         interior_max_w=float(adaptive_cfg.sandwich_interior_max_w) if adaptive_cfg is not None else 18.0,
         y_flare=float(y_flare),
     )
-    if jb >= 2.4:
+    # Self-judging crosstalk stain cleanup + spiral bead-chain unification + co-linear stroke stitching
+    cur_fid, n_f = clean_stroke_crosstalk_smudges_2x(
+        cur_fid, n_f, sr_clean, bnd_2x, ic_2x, skel_field.skel_2x,
+        max_passes=4,
+        y_flare=float(y_flare),
+    )
+    cur_fid, n_f = unify_bleached_bead_chains_2x(
+        cur_fid, n_f, sr_clean, bnd_2x, ic_2x, skel_field.skel_2x,
+        max_passes=3,
+        y_flare=float(y_flare),
+    )
+    cur_fid, n_f = unify_colinear_stroke_segments_2x(
+        cur_fid, n_f, sr_clean, bnd_2x, ic_2x, skel_field.skel_2x,
+        max_gap_px=3.5,
+        y_flare=float(y_flare),
+    )
+    if topo_jb >= 2.4:
         cur_fid, n_f = flatten_soft_inner_glow_bands_2x(
             cur_fid, n_f, sr_clean, bnd_2x, ic_2x,
             skel_2x=skel_field.skel_2x,
-            max_inner_de=min(17.5, 16.0 + 0.8 * max(0.0, jb - 3.0)) * stroke_mult,
+            max_inner_de=min(17.5, 16.0 + 0.8 * max(0.0, topo_jb - 3.0)) * stroke_mult,
             max_inner_dl=13.5,
             min_outer_dl=22.0,
             y_flare=float(y_flare),
@@ -853,7 +1062,7 @@ def segment_unified_planar_2x(
     cur_fid, n_f = flatten_low_span_soft_compartments_2x(
         cur_fid, n_f, sr_clean, bnd_2x, ic_2x,
         skel_2x=skel_field.skel_2x,
-        jnd_base=eff_jb,
+        jnd_base=base_jb,
         y_flare=float(y_flare),
     )
     # Post-unification AA-sliver sweep: cleans residual 2-flank AA rims exposed once strokes/rings unify
@@ -862,7 +1071,7 @@ def segment_unified_planar_2x(
         ic_2x=ic_2x,
         skel_2x=skel_field.skel_2x,
         stroke_body_2x=skel_field.stroke_body_2x,
-        jnd_base=eff_jb,
+        jnd_base=base_jb,
         y_flare=float(y_flare),
         max_passes=2,
     )
@@ -870,9 +1079,18 @@ def segment_unified_planar_2x(
     cur_fid, n_f = clean_micro_islands_and_specks_2x(
         cur_fid, n_f, sr_clean, bnd_2x,
         skel_2x=skel_field.skel_2x,
-        jnd_base=eff_jb,
+        jnd_base=base_jb,
         y_flare=float(y_flare),
     )
+    # Tier-specific fill/gradient coarsening (`low` / `medium`): strictly locks all verified strokes so
+    # lowering color count simplifies ONLY fills & gradients without ever degrading or recoloring thin lines!
+    if eff_jb > base_jb + 0.05:
+        cur_fid, n_f = merge_non_stroke_fills_2x(
+            cur_fid, n_f, sr_clean, bnd_2x, ic_2x, skel_field.skel_2x, skel_field.stroke_body_2x,
+            jnd_base=eff_jb,
+            a_ricco=eff_a_ricco,
+            y_flare=float(y_flare),
+        )
     # Constant-width smooth rim bands around bright fills + short rim-gap bridging (geometry only)
     pre_fid, n_pre = cur_fid, n_f
     refine_halos = adaptive_cfg is not None and adaptive_cfg.refine_halos
@@ -891,6 +1109,12 @@ def segment_unified_planar_2x(
         cur_fid, n_f, rim_parent = regularize_rim_bands_2x(cur_fid, n_f, sr_clean, return_parent=True, **rim_kw)
     else:
         rim_parent = np.arange(n_f, dtype=np.int64)
+    # Guarantee local minimum stroke width (`>= 2 subpx` = `1.0 px` in SVG) before & after boundary smoothing
+    # so verified thin strokes never collapse into hair-thin pinched necks or 0-width diagonal bowties.
+    cur_fid, n_f, sw1_parent = enforce_min_stroke_width_2x(
+        cur_fid, n_f, sr_clean, ic_2x, skel_field.skel_2x, return_parent=True,
+    )
+    rim_parent = rim_parent[sw1_parent]
     # Global soft-vote smoothing of every shared sub-pixel boundary (knobs / notches / wedges / stair bumps)
     sm_kw = (
         dict(
@@ -901,8 +1125,14 @@ def segment_unified_planar_2x(
         if adaptive_cfg is not None
         else {}
     )
-    cur_fid, n_f, sm_parent = smooth_label_boundaries_2x(cur_fid, n_f, **sm_kw)
+    cur_fid, n_f, sm_parent = smooth_label_boundaries_2x(
+        cur_fid, n_f, skel_2x=skel_field.skel_2x, **sm_kw
+    )
     rim_parent = rim_parent[sm_parent]
+    cur_fid, n_f, sw2_parent = enforce_min_stroke_width_2x(
+        cur_fid, n_f, sr_clean, ic_2x, skel_field.skel_2x, return_parent=True,
+    )
+    rim_parent = rim_parent[sw2_parent]
 
     # 8. Matrix-Free Inverse-PSF Pure Color Reconstruction + O(P) Mesopic Perceptual Palette Consolidation
     # Colours are solved on the pre-regularization faces (true pixels) and inherited by the regularized geometry
@@ -944,14 +1174,15 @@ def segment_unified_planar_2x(
         stroke_body_2x=skel_field.stroke_body_2x,
         max_grad_steps=int(max_grad_steps),
         allow_subdivide=bool(subdivide_gradients),
+        exact_target_colors=exact_target_colors,
         jnd_base=eff_jb,
         pal_merge_jnd=eff_pal_jnd,
         a_ricco=eff_a_ricco,
         y_flare=float(y_flare),
     )
-    need_post_dedup = (not subdivide_gradients) and len(pal_hexes) > 1 and (
-        len(pal_hexes) > n_pre_cap
-        or (exact_target_colors is not None and len(pal_hexes) > int(exact_target_colors))
+    over_color_cap = exact_target_colors is not None and len(pal_hexes) > int(exact_target_colors)
+    need_post_dedup = len(pal_hexes) > 1 and (
+        over_color_cap or ((not subdivide_gradients) and len(pal_hexes) > n_pre_cap)
     )
     if need_post_dedup:
         cap_rgbs = np.array(
@@ -972,8 +1203,14 @@ def segment_unified_planar_2x(
             y_flare=float(y_flare),
         )
         pal_hexes = [f"#{int(r):02x}{int(g):02x}{int(b):02x}" for r, g, b in fin_rgbs.tolist()]
-    if int(min_region_area_2x) > 0:
-        reg_2x, reg_pal, pal_hexes = _absorb_degenerate_specks_2x(
-            reg_2x, reg_pal, pal_hexes, max_speck_area_2x=int(min_region_area_2x),
+    if float(min_region_area_px) > 0.0 or int(min_region_area_2x) > 0:
+        reg_2x, reg_pal, pal_hexes = absorb_small_regions_2x(
+            reg_2x,
+            reg_pal,
+            pal_hexes,
+            min_region_area_px=float(min_region_area_px),
+            max_speck_area_2x=int(min_region_area_2x),
+            skel_2x=skel_field.skel_2x,
+            y_flare=float(y_flare),
         )
     return reg_2x, reg_pal, pal_hexes, sr_clean

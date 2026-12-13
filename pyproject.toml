@@ -1,6 +1,6 @@
 [project]
 name = "lumina-imtvec"
-version = "3.1.0"
+version = "3.1.1"
 description = "Lumina-IMTVec (Subpixel-Vec v3.1): V5 Two-Stage Line-Boundary CNN + Adaptive ONNX Meta-Parameter Predictor + Lumina Layer Studio Native Flat-Gradient Planar SVG Engine"
 readme = "README.md"
 license = { file = "LICENSE" }

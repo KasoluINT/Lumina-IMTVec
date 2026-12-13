@@ -16,8 +16,23 @@ if str(ROOT) not in sys.path:
 
 from core.primitive_fit import fit_shared_chain, reverse_primitives
 from core.planar_graph import SharedChain, extract_subpixel_planar_graph
-from core.perceptual_merge import refine_rim_contacts_2x, regularize_rim_bands_2x, stabilize_rim_chains_2x
+from core.perceptual_merge import (
+    _split_sandwiched_mixture_bands_2x,
+    complete_stroke_and_rim_paths_2x,
+    refine_rim_contacts_2x,
+    regularize_rim_bands_2x,
+    smooth_label_boundaries_2x,
+    stabilize_rim_chains_2x,
+)
 from core.preprocess import assess_patina_level
+from core.deblur_quant import absorb_small_regions_2x
+from core.stroke_integrity import (
+    clean_stroke_crosstalk_smudges_2x,
+    enforce_min_stroke_width_2x,
+    merge_non_stroke_fills_2x,
+    unify_bleached_bead_chains_2x,
+    unify_colinear_stroke_segments_2x,
+)
 from core.subpixel_accel_cpp import is_cpp_available
 from core.svg_render import render_svg_rgba
 from core.vectorizer import COLOR_TIERS, vectorize_image_subpixel
@@ -347,6 +362,19 @@ def test_rgba_transparency_preservation() -> None:
         print("[TESTS PASS] RGBA transparency (exterior + interior hole) preserved in solid & svg_gradient")
 
 
+def test_ultra_strict_target_colors_cap() -> None:
+    """Verify ultra PCA gradient stratification strictly respects explicit target_colors without rebounding."""
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "grad_cap.png"
+        _make_synth_gradient_card(p)
+        res = vectorize_image_subpixel(
+            p, color_tier="ultra", target_colors=18, preprocess_mode="off", gradient_mode="solid",
+        )
+        assert res.n_colors <= 18, f"Expected <=18 colors under strict cap, got {res.n_colors}"
+        assert res.n_regions > 0
+    print(f"[TESTS PASS] ultra strict target_colors cap enforced ({res.n_colors} <= 18)")
+
+
 def test_patina_detector_clean_vs_jpeg() -> None:
     import io
 
@@ -375,6 +403,329 @@ def test_patina_detector_clean_vs_jpeg() -> None:
     print(f"[TESTS PASS] patina detector clean={pa_clean.recommended_mode}({pa_clean.score}) vs Q55_420={pa_jpg.recommended_mode}({pa_jpg.score})")
 
 
+def test_anti_beading_sandwich_and_boundary_smoothing() -> None:
+    """Verify upstream anti-beading guards protect painted thin lines while preserving optical seam splits."""
+    from skimage.measure import label as sk_label
+
+    # 1. _split_sandwiched_mixture_bands_2x:
+    #    - Left half: genuine 2-px dark-olive painted line (L=142) between yellow (L=225) & green (L=164) + skel_2x
+    #      -> MUST survive 100% continuous (1 connected component, zero beading).
+    #    - Right half: spurious non-valley optical yellow|cyan mixture band (L=215) extending from a dark-bg rim
+    #      -> MUST still be cleanly split into yellow/cyan.
+    labels = np.zeros((80, 120), dtype=np.int32)
+    labels[10:70, 5:35] = 1     # bright yellow fill
+    labels[10:70, 35:37] = 2    # 2-px genuine dark-olive painted line
+    labels[10:70, 37:62] = 3    # bright green fill
+    # Right side: dark background (0) surrounding yellow(4) & cyan(5) with a shared bright rim(6) spilling between them
+    labels[12:68, 70:112] = 6   # rim
+    labels[15:40, 73:109] = 4   # yellow upper half
+    labels[43:65, 73:109] = 5   # cyan lower half (3-px optical green mixture band at rows 40:43)
+
+    colors = np.array(
+        [
+            [5, 5, 8],          # 0: dark bg
+            [251, 231, 121],    # 1: yellow
+            [131, 157, 96],     # 2: dark-olive painted line (luminance valley!)
+            [119, 192, 132],    # 3: green
+            [250, 245, 85],     # 4: STAR-like yellow
+            [115, 245, 220],    # 5: STAR-like cyan
+            [170, 242, 145],    # 6: non-valley optical yellow+cyan mixture
+        ],
+        dtype=np.uint8,
+    )
+    clean = colors[labels].copy()
+    # Slight realistic per-pixel noise along the olive line (previously caused partial shattering into beads)
+    clean[10:70:2, 35:37] = (145, 168, 104)
+    skel = np.zeros(labels.shape, dtype=bool)
+    skel[10:70, 35] = True
+    ic = np.zeros(labels.shape, dtype=np.float32)
+    ic[10:70, 35:37] = 0.72
+
+    out_f, _ = _split_sandwiched_mixture_bands_2x(labels, 7, clean, ic_2x=ic, skel_2x=skel)
+    # Genuine olive line (rows 10:70, cols 35:37) must remain 1 single intact face distinct from yellow & green
+    olive_ids = np.unique(out_f[12:68, 35:37])
+    assert len(olive_ids) == 1, f"Genuine thin painted line shattered into {len(olive_ids)} beads!"
+    assert olive_ids[0] != out_f[40, 20] and olive_ids[0] != out_f[40, 50]
+    # Non-valley optical mixture band (rows 40:43, cols 80:102) between yellow & cyan MUST be split away
+    seam_rem = np.sum(out_f[40:43, 80:102] == out_f[13, 90])
+    assert seam_rem == 0, f"Optical yellow|cyan interior mixture band should be split, {seam_rem} px left"
+
+    # 2. smooth_label_boundaries_2x:
+    #    - Large thick dark shadow (global r_m >> 1.05) connected to a thin 2-px diagonal dark branch with skel_2x
+    #      + a 1-px protruding bump on the thick shadow's flat wall.
+    #    -> Diagonal thin branch must stay 100% 4-connected to the shadow (ZERO beading), while bump smooths away.
+    sm_in = np.zeros((80, 80), dtype=np.int32)
+    sm_in[10:42, 10:42] = 1     # thick dark shadow (area=1024, r_m ~ 8.0 >> 1.05)
+    sm_in[25, 42:44] = 1        # 2-px protruding knob on right flat wall of thick shadow
+    sm_skel = np.zeros((80, 80), dtype=bool)
+    for k in range(28):
+        y, x = 41 + k, 41 + k
+        sm_in[y, x] = 1
+        sm_in[y, x + 1] = 1     # 4-connected 2-px diagonal thin branch
+        sm_skel[y, x] = True
+
+    sm_out, _, sm_par = smooth_label_boundaries_2x(sm_in, 2, skel_2x=sm_skel, sigma=1.5, n_iters=2)
+    dark_mask = sm_par[sm_out] == 1
+    cc = sk_label(dark_mask.astype(np.uint8), connectivity=1)
+    assert int(cc.max()) == 1, f"Thin diagonal branch severed into {int(cc.max())} disconnected pieces!"
+    assert bool(dark_mask[66, 66]), "Thin diagonal branch tip must survive smoothing"
+    assert not bool(dark_mask[25, 43]), "Protruding knob tip on thick wall should still smooth away"
+
+    # 3. complete_stroke_and_rim_paths_2x Phase 1 (subpixel-phase bleached-ink unification vs colored line guard):
+    #    - A thin black ink line between yellow & green whose upper segments are subpixel-bleached into olive/brown
+    #      must unify into 1 continuous dark-ink face (zero multi-color dashed fragmentation).
+    #    - A genuine red painted line touching the same dark ink anchor between cream & green must stay red!
+    p1 = np.zeros((80, 120), dtype=np.int32)
+    p1[:, :30] = 1          # yellow left fill
+    p1[:, 32:60] = 2        # green right fill
+    p1[50:80, 30:32] = 0    # pure black core segment (area=60)
+    p1[30:50, 30:32] = 3    # hop-1 bleached dark-olive segment (linear mix of black + yellow/green)
+    p1[12:30, 30:32] = 4    # hop-2 bleached lighter-olive segment (linear mix of black + yellow/green)
+    p1[0:12, 30:32] = 1
+    # Right side: cream(5) | red painted line(6) | green(7) touching dark anchor(8) at bottom
+    p1[:, 60:88] = 5
+    p1[:, 90:120] = 7
+    p1[10:60, 88:90] = 6    # genuine red line (off linear bleach cone!)
+    p1[60:80, 88:90] = 8    # dark ink anchor
+    p1[0:10, 88:90] = 5
+
+    p1_cols = np.array(
+        [
+            [6, 7, 7],          # 0: black ink
+            [255, 222, 115],    # 1: yellow
+            [147, 183, 96],     # 2: green
+            [115, 118, 61],     # 3: hop-1 linear-RGB bleached black on yellow/green
+            [142, 150, 80],     # 4: hop-2 linear-RGB bleached black on yellow/green
+            [254, 231, 174],    # 5: cream
+            [192, 54, 41],      # 6: genuine red painted line
+            [119, 192, 132],    # 7: green
+            [6, 7, 7],          # 8: dark ink anchor
+        ],
+        dtype=np.uint8,
+    )
+    p1_clean = p1_cols[p1]
+    p1_bnd = np.full(p1.shape, 0.85, dtype=np.float32)
+    p1_ic = np.zeros(p1.shape, dtype=np.float32)
+    p1_ic[12:80, 30:32] = 0.76
+    p1_ic[10:80, 88:90] = 0.72
+    p1_sk = np.zeros(p1.shape, dtype=bool)
+    p1_sk[12:80, 30] = True
+    p1_sk[10:80, 88] = True
+
+    p1_out, _ = complete_stroke_and_rim_paths_2x(p1, 9, p1_clean, p1_bnd, p1_ic, p1_sk)
+    # Entire vertical black+bleached stroke (rows 12:80, cols 30:32) must merge into ONE single dark-ink face!
+    assert len(np.unique(p1_out[12:80, 30:32])) == 1, "Bleached subpixel-phase ink segments must unify into 1 stroke!"
+    # Genuine red painted line (rows 10:60, cols 88:90) must stay distinct from dark ink anchor (rows 60:80)!
+    assert p1_out[30, 88] != p1_out[70, 88], "Genuine red painted line must NOT merge into dark ink!"
+    print("[TESTS PASS] upstream anti-beading (sandwich split + 4-connected smoothing + bleached-ink unification)")
+
+
+def test_stroke_integrity_smudges_colinear_and_min_width() -> None:
+    """Verify self-judging crosstalk stain cleanup, co-linear stroke stitching, and >=2-subpx min-width guard."""
+    from skimage.measure import label as sk_label
+
+    # 1. clean_stroke_crosstalk_smudges_2x:
+    #    - Case A: 1-px parallel olive AA skirt (sk=0.8) wedged between black stroke & green fill -> merges into stroke.
+    #    - Case B: off-spine compression stain (sk=0.0) wedged between black stroke & green fill -> splits cleanly.
+    #    - Guard: genuine red rim touching black stroke -> untouched.
+    lab = np.zeros((80, 120), dtype=np.int32)
+    lab[:, :28] = 1          # yellow fill
+    lab[:, 28:31] = 0        # dark stroke network (r_m <= 1.5)
+    lab[10:40, 31:32] = 2    # Case A: 1-px on-spine olive skirt (30 px)
+    lab[45:65, 31:33] = 3    # Case B: 2-px off-spine compression side stain (40 px)
+    lab[:, 31:60] = np.where((lab[:, 31:60] == 2) | (lab[:, 31:60] == 3), lab[:, 31:60], 4)  # green fill
+    # Right half: genuine red line (6) next to dark stroke (5) and cream fill (7)
+    lab[:, 60:86] = 5
+    lab[:, 86:89] = 6        # genuine red line
+    lab[:, 89:120] = 7       # cream fill
+    cols = np.array(
+        [
+            [8, 9, 8],          # 0: black stroke
+            [254, 226, 120],    # 1: yellow
+            [103, 110, 58],     # 2: linear-RGB mix of black + green (on-spine skirt)
+            [115, 130, 70],     # 3: linear-RGB mix of black + green (off-spine stain)
+            [168, 186, 102],    # 4: green fill
+            [8, 9, 8],          # 5: dark stroke
+            [202, 16, 18],      # 6: genuine red line (off bleach cone)
+            [254, 234, 174],    # 7: cream fill
+        ],
+        dtype=np.uint8,
+    )
+    clean = cols[lab]
+    bnd = np.full(lab.shape, 0.85, dtype=np.float32)
+    ic = np.zeros(lab.shape, dtype=np.float32)
+    ic[:, 28:31] = 0.80
+    ic[10:40, 31:32] = 0.75
+    ic[45:65, 31:33] = 0.12
+    ic[:, 86:89] = 0.75
+    sk = np.zeros(lab.shape, dtype=bool)
+    sk[:, 29] = True
+    sk[10:40, 31] = True
+    sk[:, 87] = True
+
+    out_s, _ = clean_stroke_crosstalk_smudges_2x(lab, 8, clean, bnd, ic, sk)
+    assert out_s[25, 31] == out_s[25, 29], "On-spine bleached parallel skirt must merge into host stroke"
+    assert len(np.unique(out_s[45:65, 29:36])) == 2, "Off-spine side stain must split cleanly between stroke and fill"
+    assert out_s[40, 87] != out_s[40, 70] and out_s[40, 87] != out_s[40, 100], "Genuine red line must stay untouched"
+
+    # 2. unify_colinear_stroke_segments_2x:
+    #    Two different-shade olive stroke segments between the SAME yellow|green flanks with a 2-subpx pinched gap
+    #    must unify into 1 continuous single-color 4-connected stroke!
+    co = np.zeros((70, 70), dtype=np.int32)
+    co[:, :34] = 1           # yellow fill
+    co[:, 34:] = 2           # green fill
+    co[10:32, 33:35] = 3     # upper olive segment (darker)
+    co[34:56, 33:35] = 4     # lower olive segment (lighter bleached, 2-px pinched gap at rows 32..33!)
+    co_cols = np.array(
+        [
+            [0, 0, 0],
+            [254, 226, 120],    # 1: yellow
+            [165, 223, 152],    # 2: light green
+            [98, 141, 89],      # 3: darker olive stroke
+            [121, 163, 106],    # 4: lighter olive stroke
+        ],
+        dtype=np.uint8,
+    )
+    co_clean = co_cols[co]
+    co_bnd = np.full(co.shape, 0.85, dtype=np.float32)
+    co_ic = np.zeros(co.shape, dtype=np.float32)
+    co_ic[10:56, 33:35] = 0.70
+    co_sk = np.zeros(co.shape, dtype=bool)
+    co_sk[10:56, 34] = True
+
+    co_out, _ = unify_colinear_stroke_segments_2x(co, 5, co_clean, co_bnd, co_ic, co_sk)
+    assert co_out[20, 34] == co_out[45, 34], "Co-linear stroke segments across 2-px pinched gap must unify"
+    cc_co = sk_label((co_out == co_out[20, 34]).astype(np.uint8), connectivity=1)
+    assert int(cc_co.max()) == 1, "Bridged co-linear stroke must be 1 single 4-connected component"
+
+    # 3. enforce_min_stroke_width_2x:
+    #    A 1-subpx vertical neck (`width=1`) + a 0-width diagonal bowtie pinch on a stroke between wide fills
+    #    must be reinforced to >= 2 subpx width without touching already-wide (>=2 subpx) segments!
+    mw = np.zeros((70, 70), dtype=np.int32)
+    mw[:, :35] = 1           # wide yellow fill
+    mw[:, 35:] = 2           # wide green fill
+    mw[10:25, 34:36] = 3     # healthy 2-subpx upper section
+    mw[25:40, 34:35] = 3     # pinched 1-subpx thin neck!
+    mw[40:55, 35:37] = 3     # healthy 2-subpx lower section shifted +1 -> diagonal bowtie at (39,34)-(40,35)!
+    mw_clean = co_cols[[0, 1, 2, 3]][mw]
+    mw_ic = np.zeros(mw.shape, dtype=np.float32)
+    mw_ic[10:55, 34:37] = 0.72
+    mw_sk = np.zeros(mw.shape, dtype=bool)
+    mw_sk[10:40, 34] = True
+    mw_sk[40:55, 35] = True
+
+    mw_out, _, mw_par = enforce_min_stroke_width_2x(mw, 4, mw_clean, mw_ic, mw_sk, return_parent=True)
+    st_mask = mw_par[mw_out] == 3
+    assert int(sk_label(st_mask.astype(np.uint8), connectivity=1).max()) == 1, "Bowtie pinch must become 4-connected"
+    row_widths = [int(st_mask[y].sum()) for y in range(26, 39)]
+    assert min(row_widths) >= 2, f"1-subpx thin neck must be reinforced to >= 2 subpx, got min={min(row_widths)}"
+    assert int(st_mask[15].sum()) == 2, "Already-healthy 2-subpx stroke segment must not bloat"
+
+    # 3b. Sub-pass 0 (0-width wide-fill invasion across a continuous skel_2x) + Sub-pass C (3-sided notch)
+    #     + open stroke tip immunity:
+    pz = np.zeros((70, 70), dtype=np.int32)
+    pz[:35, :] = 1           # wide yellow fill above
+    pz[35:, :] = 2           # wide green fill below
+    pz[34:36, 10:55] = 3     # horizontal dark stroke across middle
+    pz[34:36, 32:34] = 2     # 2-subpx wide-fill invasion severing stroke right on skel_2x!
+    pz[34, 22] = 1           # 1-subpx 3-sided concave side notch chewed into top of stroke!
+    pz_cols = np.array([[0, 0, 0], [254, 226, 120], [165, 223, 152], [10, 12, 10]], dtype=np.uint8)
+    pz_clean = pz_cols[pz]
+    pz_ic = np.zeros(pz.shape, dtype=np.float32)
+    pz_ic[34:36, 10:60] = 0.72
+    pz_sk = np.zeros(pz.shape, dtype=bool)
+    pz_sk[35, 10:59] = True  # continues 4 px past open right tip at x=55 (must NOT extend open tip!)
+
+    pz_out, _, pz_par = enforce_min_stroke_width_2x(pz, 4, pz_clean, pz_ic, pz_sk, return_parent=True)
+    pz_st = pz_par[pz_out] == 3
+    assert int(sk_label(pz_st.astype(np.uint8), connectivity=1).max()) == 1, "0-width skeleton pinch must bridge into 1 stroke"
+    assert bool(pz_st[34, 22]), "3-sided concave stroke notch with strong ic_2x must be healed"
+    col_widths = [int(pz_st[:, x].sum()) for x in range(12, 53)]
+    assert min(col_widths) >= 2, f"Healed horizontal stroke must maintain >= 2 subpx width, got min={min(col_widths)}"
+    assert not bool(pz_st[35, 57]), "Open stroke tip must NOT be falsely extended along stray skel_2x"
+
+    # 4. merge_non_stroke_fills_2x (tier-invariant stroke lock under low/medium fill coarsening):
+    #    Low-contrast adjacent fills (1, 2) must merge under high jnd_base=4.6 while an adjacent thin
+    #    painted stroke (3, even with modest contrast!) stays 100% locked and separate.
+    fl_t = np.zeros((60, 60), dtype=np.int32)
+    fl_t[:, :30] = 1         # pale yellow fill A
+    fl_t[:, 30:] = 2         # slightly warmer yellow fill B (low dE ~ 3.5 -> should merge!)
+    fl_t[10:50, 29:31] = 3   # thin painted line on skel_2x -> MUST remain locked!
+    fl_cols = np.array([[0, 0, 0], [250, 224, 118], [244, 215, 112], [195, 165, 82]], dtype=np.uint8)
+    fl_clean = fl_cols[fl_t]
+    fl_bnd = np.zeros(fl_t.shape, dtype=np.float32)
+    fl_ic = np.zeros(fl_t.shape, dtype=np.float32)
+    fl_ic[10:50, 29:31] = 0.72
+    fl_sk = np.zeros(fl_t.shape, dtype=bool)
+    fl_sk[10:50, 29] = True
+    fl_out, _ = merge_non_stroke_fills_2x(fl_t, 4, fl_clean, fl_bnd, fl_ic, fl_sk, jnd_base=4.6, a_ricco=20.0)
+    assert fl_out[30, 10] == fl_out[30, 50], "Low-contrast non-stroke fills must merge under low tier jnd_base"
+    assert fl_out[30, 29] != fl_out[30, 10], "Locked thin stroke must NEVER merge into fill under low tier"
+
+    # 5. unify_bleached_bead_chains_2x:
+    #    A multi-hop spiral bleached chain (dark-olive beads wrapped inside a pale L~75 yellow-olive sheath
+    #    touching a black anchor inside bright yellow L~90 fill) must unify into pure black, while a genuine
+    #    reddish-brown painted stroke (`#733921`, off the black-yellow linear bleach line) stays 100% protected!
+    bc = np.zeros((70, 70), dtype=np.int32)
+    bc[:, :] = 1             # bright yellow hair fill (#fee178)
+    bc[6:10, 10:60] = 2      # top pure-black stroke anchor (#090b08, 4-subpx = 2px thick, r_m ~ 1.85)
+    bc[10:36, 23:27] = 3     # pale bleached sheath (#c5b55a, L~74) wrapping the dark beads below
+    bc[14:20, 24:26] = 4     # dark-olive bead #1 (#695f2e) isolated inside sheath!
+    bc[24:31, 24:26] = 5     # dark-olive bead #2 (#695f2e) isolated inside sheath!
+    bc[10:36, 46:48] = 6     # genuine reddish-brown painted hair line (#733921) touching anchor!
+    bc_cols = np.array(
+        [
+            [0, 0, 0],
+            [254, 225, 120],   # 1: bright yellow
+            [9, 11, 8],        # 2: pure black anchor
+            [197, 181, 90],    # 3: pale yellow-olive sheath (exact black+yellow bleach!)
+            [105, 95, 46],     # 4: dark olive bead 1 (exact black+yellow bleach!)
+            [105, 95, 46],     # 5: dark olive bead 2
+            [115, 57, 33],     # 6: genuine reddish-brown painted stroke (off bleach cone!)
+        ],
+        dtype=np.uint8,
+    )
+    bc_clean = bc_cols[bc]
+    bc_bnd = np.full(bc.shape, 0.85, dtype=np.float32)
+    bc_ic = np.zeros(bc.shape, dtype=np.float32)
+    bc_ic[6:10, 10:60] = 0.80
+    bc_ic[10:36, 24:26] = 0.72
+    bc_ic[10:36, 23] = 0.28
+    bc_ic[10:36, 26] = 0.28
+    bc_ic[10:36, 46:48] = 0.72
+    bc_sk = np.zeros(bc.shape, dtype=bool)
+    bc_sk[8, 10:60] = True
+    bc_sk[10:36, 24] = True
+    bc_sk[10:36, 47] = True
+    bc_out, _ = unify_bleached_bead_chains_2x(bc, 7, bc_clean, bc_bnd, bc_ic, bc_sk)
+    assert bc_out[17, 24] == bc_out[8, 24], "Spiral olive bead 1 must unify into black anchor"
+    assert bc_out[27, 24] == bc_out[8, 24], "Spiral olive bead 2 must unify into black anchor"
+    assert bc_out[22, 23] == bc_out[22, 10], "Off-spine pale bleached sheath shoulder must return to yellow fill"
+    assert bc_out[22, 47] != bc_out[8, 47], "Genuine reddish-brown painted line must NOT turn black"
+
+    # 6. absorb_small_regions_2x (Smart Auto vs Explicit Hard Minimum Area):
+    #    - Smart Auto (min_region_area_px=0.0): absorbs 8-subpx multi-neighbor muddy brown boundary cap into
+    #      closer black tip (not yellow fill), while preserving 8-subpx enclosed high-contrast black nose dot.
+    #    - Explicit (min_region_area_px=6.0 -> 24 subpx): absorbs ALL regions < 24 subpx including the dot.
+    sr_reg = np.zeros((40, 40), dtype=np.int32)
+    sr_reg[10:18, 10:15] = 1     # black tip (40 subpx = 10 px^2)
+    sr_reg[18:20, 10:14] = 2     # muddy brown boundary cap (8 subpx = 2 px^2, touches black + yellow!)
+    sr_reg[28:30, 28:32] = 3     # isolated high-contrast black nose dot (8 subpx = 2 px^2, 1 neighbor!)
+    sr_pal = np.array([0, 1, 2, 1], dtype=np.int32)
+    sr_hex = ["#f9be4c", "#090b08", "#4b3b1b"]
+
+    a_reg, a_pal, a_hex = absorb_small_regions_2x(sr_reg, sr_pal, sr_hex, min_region_area_px=0.0)
+    assert a_hex[int(a_pal[a_reg[18, 11]])] == "#090b08", "Auto mode must absorb muddy brown cap into closer black tip"
+    assert a_hex[int(a_pal[a_reg[28, 29]])] == "#090b08", "Auto mode must preserve enclosed high-contrast nose dot"
+    assert "#4b3b1b" not in a_hex, "Orphan muddy brown palette color must be dropped after absorption"
+
+    h_reg, h_pal, h_hex = absorb_small_regions_2x(sr_reg, sr_pal, sr_hex, min_region_area_px=6.0)
+    h_areas = np.bincount(h_reg.ravel())
+    assert int(h_areas[h_areas > 0].min()) >= 24, f"Explicit min_region_area=6px^2 must leave no region < 24 subpx, got {h_areas}"
+    assert h_hex[int(h_pal[h_reg[28, 29]])] == "#f9be4c", "Explicit min_region_area=6px^2 must absorb 2px^2 dot into fill"
+    print("[TESTS PASS] stroke_integrity (crosstalk + bead-chain + co-linear + >=2-subpx + tier-lock + min_region_area)")
+
+
 if __name__ == "__main__":
     test_supported_rim_chain()
     test_rim_transition_follows_connected_evidence()
@@ -382,9 +733,12 @@ if __name__ == "__main__":
     test_soft_halo_vs_flat_rim()
     test_shared_rim_valley()
     test_multicolor_rim_junction()
+    test_anti_beading_sandwich_and_boundary_smoothing()
+    test_stroke_integrity_smudges_colinear_and_min_width()
     test_primitive_exact_reversal()
     test_dual_track_cpp_and_pure_python_parity()
     test_patina_detector_clean_vs_jpeg()
+    test_ultra_strict_target_colors_cap()
     test_four_tiers_and_dual_gradient_modes()
     test_lumina_studio_native_contract()
     test_rgba_transparency_preservation()

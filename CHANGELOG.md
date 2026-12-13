@@ -1,5 +1,25 @@
 # Changelog
 
+## [3.1.1] - 2026-12-13 — Unified Stroke Integrity, Configurable `min_region_area`, Strict Color Cap & Apple HIG Studio WebUI
+- **Unified Stroke Integrity & Four-Tier Line Consistency (`core/stroke_integrity.py`, `core/perceptual_merge.py`, `core/deblur_quant.py`, `core/inverse_color.py`)**:
+  - Consolidates all line-protection and de-beading capabilities into one universal pipeline shared identically across all 4 tiers (`低 56c / 中 88c / 高 128c / 极致 224c`); switching tiers now adjusts fill/gradient stratification without weakening thin strokes or hairlines.
+  - Adds self-judging linear-RGB bleach-cone smudge cleaning (`clean_stroke_crosstalk_smudges_2x`), co-linear multi-color / beaded / spiral stroke unification (`unify_colinear_stroke_segments_2x`), and guaranteed minimum local stroke-width reinforcement with 0-width bowtie neck stitching (`enforce_min_stroke_width_2x`).
+- **Configurable Small-Region Absorption (`min_region_area`, `core/deblur_quant.py`, `core/vectorizer.py`, `webui.py`, `index.html`)**:
+  - Adds optional `min_region_area` (`0–200`, unit `1x px²`) in backend API (`POST /api/vectorize`, `GET /api/status`, `GET /api/jobs`) and WebUI Advanced Overrides.
+  - `0` (smart auto default) absorbs `≤ 1 px²` degenerate specks and `≤ 4 px²` multi-neighbor AA fringe caps while preserving isolated high-contrast single-neighbor dots (such as nose beauty marks and eye highlights); `> 0` iteratively merges regions `< min_region_area` into the perceptually closest neighboring large region (`CIEDE2000 - 2.0 × shared_border_ratio`) and prunes orphan palette colors for cleaner Lumina 3D multi-color printing.
+- **Strict Color-Cap Enforcement & `O(M²)` Palette Consolidation (`core/deblur_quant.py`, `core/inverse_color.py`, `core/vectorizer.py`)**:
+  - Fixes a bug where `ultra` (`极致`) tier PCA gradient subdivision bypassed the user's `target_colors` cap (e.g., requesting `90` colors rebounding to `250`). All 4 tiers now strictly enforce `target_colors`.
+  - Accelerates Pass-3 agglomerative palette capping in `consolidate_palette_jnd` from `O(M³)` to incremental heap `O(M²)`.
+- **Apple HIG macOS Creative Studio WebUI & Smooth GPU Split Curtain (`index.html`, `webui.py`)**:
+  - Redesigned `index.html` into a clean Apple HIG macOS studio interface (WCAG `≥ 4.5:1` verified in Light & Dark modes, automatic OS `prefers-color-scheme`, collapsible sidebar `Ctrl+\` / `⌘\`, `01–03` step inspector, floating Liquid Glass bottom HUD & telemetry popover, keyboard shortcuts `1–4` / `Space` / `0/+/-`).
+  - Rebuilt split-curtain comparison with dual-inverse GPU `translate3d` layers + `rAF` coalescing + `draggable="false"` / `dragstart` prevention + `24 px` full-height divider hit strip + native-res `resvg` PNG at `≤ 105%` zoom with flicker-free upgrade to true `/svg` above `105%` and HTTP memory caching (`Cache-Control: private, max-age=3600` on immutable job files).
+  - Advanced Overrides display live numeric defaults synced from gradient tiers (`56/88/128/224` colors, `0.36/0.33/0.30/0.24` tol), add `最小区块合并 (px²)` with quick presets (`自动 (0) / 4 / 8 / 20`, preserved across tier switches) and viewport-clamped hover `?` tooltips for both `tol` and `min_region_area`, and annotate active `≥{val}px²` thresholds in telemetry, header subtitle, and recent history cards.
+  - Fixes full-viewport empty-bottom-half layout collapse on high-resolution screens and permanently resolves undeletable legacy/corrupted ghost history records (startup self-healing in `_load_jobs()`, legacy ID delete support, `POST /api/delete_job` fallback, thumbnail error placeholders).
+- **Regression Suite (`tests/test_subpixel_v3.py`)**:
+  - 15 core contract tests (covering stroke integrity, anti-beading, strict `ultra` `target_colors` cap, RGBA transparency, and Lumina native contract) passing in both C++17 and pure-Python (`LUMINA_DISABLE_CPP=1` / `LIMTVEC_DISABLE_CPP=1`) modes.
+
+---
+
 ## [3.1.0] - 2026-12-12 — V5 Two-Stage Line Skeleton, Adaptive ONNX Meta-Params, Pure Flat-Color Gradients & Native Lumina Studio Compatibility
 - **V5 Two-Stage Line-Boundary CNN (`weights/line_boundary_v5.onnx` + `weights/line_refiner_v5_stage2.onnx`)**:
   - Replaces legacy V4 boundary heuristic with a dedicated 7+2ch line-center / line-body / boundary / tangent CNN trained to filter smooth gradients while rescuing low-contrast thin hairlines and outlines as first-class citizens (`core/line_skeleton.py`, `core/line_boundary_v5.py`).

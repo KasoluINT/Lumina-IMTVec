@@ -2770,8 +2770,10 @@ def complete_stroke_and_rim_paths_2x(
     ic_flat = ic_2x.ravel().astype(np.float64) if ic_2x is not None else np.zeros(h2 * w2, dtype=np.float64)
     rf = sr_clean.reshape(-1, 3).astype(np.float64)
 
-    # --- Phase 1: Dark Ink Outline Bleached-Pinch & Catchlight-Rim Closure ---
-    for _ in range(3):
+    # --- Phase 1: Dark Ink Outline Bleached-Pinch & Subpixel-Phase Continuation Closure ---
+    skel_flat_p1 = skel_2x.astype(np.uint8).ravel() if skel_2x is not None else np.zeros(h2 * w2, dtype=np.uint8)
+    dark_core_w: np.ndarray | None = None
+    for p1_iter in range(5):
         ea, eb, w_arr, _, perim_arr = _extract_rag_and_perim(cur, v4_edge, cur_n)
         if len(ea) == 0:
             break
@@ -2780,6 +2782,7 @@ def complete_stroke_and_rim_paths_2x(
         inv_a = 1.0 / np.maximum(areas, 1)
         bnd_m = np.bincount(fl, weights=bnd_flat, minlength=cur_n) * inv_a
         ic_m = np.bincount(fl, weights=ic_flat, minlength=cur_n) * inv_a
+        sk_m = np.bincount(fl, weights=skel_flat_p1, minlength=cur_n) * inv_a
         mean_rgb = np.stack(
             [
                 np.bincount(fl, weights=rf[:, 0], minlength=cur_n) * inv_a,
@@ -2793,7 +2796,28 @@ def complete_stroke_and_rim_paths_2x(
         mean_L = mean_lab[:, 0]
         r_m = areas / perim_arr.astype(np.float64)
 
-        is_dark_ink = (mean_L <= 26.8) & (max_rgb <= 40.0) & (areas >= 24)
+        raw_dark_ink = (mean_L <= 28.0) & (max_rgb <= 46.0) & (areas >= 12)
+        if p1_iter == 0:
+            dark_core_w = raw_dark_ink[fl].astype(np.float64)
+            is_dark_ink = raw_dark_ink
+            core_rgb = mean_rgb
+        else:
+            core_cnt = np.bincount(fl, weights=dark_core_w, minlength=cur_n)
+            has_core = core_cnt >= 12.0
+            is_dark_ink = raw_dark_ink | has_core
+            inv_c = 1.0 / np.maximum(core_cnt, 1.0)
+            core_rgb = np.where(
+                has_core[:, None],
+                np.stack(
+                    [
+                        np.bincount(fl, weights=rf[:, 0] * dark_core_w, minlength=cur_n) * inv_c,
+                        np.bincount(fl, weights=rf[:, 1] * dark_core_w, minlength=cur_n) * inv_c,
+                        np.bincount(fl, weights=rf[:, 2] * dark_core_w, minlength=cur_n) * inv_c,
+                    ],
+                    axis=1,
+                ),
+                mean_rgb,
+            )
         if not np.any(is_dark_ink):
             break
 
@@ -2805,9 +2829,9 @@ def complete_stroke_and_rim_paths_2x(
         cand_m = np.nonzero(
             (~is_dark_ink)
             & (areas >= 1)
-            & (areas <= 180)
+            & (areas <= 360)
             & (r_m <= 1.50)
-            & (np.maximum(bnd_m, ic_m) >= 0.60)
+            & (np.maximum(bnd_m, ic_m) >= 0.56)
             & (mean_L <= 74.0)
         )[0]
         if len(cand_m) == 0:
@@ -2820,60 +2844,105 @@ def complete_stroke_and_rim_paths_2x(
             dark_nbs = [(nb, w_mn) for nb, w_mn in adj[m] if is_dark_ink[nb]]
             if not dark_nbs:
                 continue
-            bright_nbs = [(nb, w_mn) for nb, w_mn in adj[m] if (not is_dark_ink[nb]) and areas[nb] > areas[m]]
+            bright_nbs = [
+                (nb, w_mn)
+                for nb, w_mn in adj[m]
+                if (not is_dark_ink[nb]) and areas[nb] > areas[m] and float(mean_L[nb]) > float(mean_L[m]) + 2.0
+            ]
             if not bright_nbs:
                 continue
+            pm_f = max(float(perim_arr[m]), 1.0)
             bright_w = sum(w_mn for _, w_mn in bright_nbs)
-            if bright_w < 0.38 * float(perim_arr[m]):
+            dark_w = sum(w_mn for _, w_mn in dark_nbs)
+            if bright_w < 0.38 * pm_f:
                 continue
-            min_bright_L = min(float(mean_L[nb]) for nb, _ in bright_nbs)
+
+            # Prefer the dark anchor sharing bright flanks with `m` (same ink stroke network), then area/contact
+            bright_set = {nb for nb, _ in bright_nbs}
+            best_d = max(
+                dark_nbs,
+                key=lambda t: (
+                    1 if any(dnb in bright_set for dnb, _ in adj[t[0]]) else 0,
+                    int(areas[t[0]]),
+                    t[1],
+                ),
+            )[0]
             lm = float(mean_L[m])
-            valley_ok = (min_bright_L >= 65.0 and lm <= min_bright_L - 12.0) or (lm <= 48.0 and float(ic_m[m]) >= 0.30)
-            if not valley_ok:
-                continue
-            # Bleached-ink test (linear RGB): a bleached ink bridge must be a non-negative mixture of the dark ink
-            # and its bright flanks. A distinct mid-tone paint (e.g. mid-green iris facet) is off that cone -> keep it.
-            if lm > 40.0:
-                d_lin = _srgb_to_lin_vec(mean_rgb[[nb for nb, _ in dark_nbs][:1]] / 255.0)[0]
-                m_lin = _srgb_to_lin_vec(mean_rgb[[m]] / 255.0)[0] - d_lin
-                f_lin = _srgb_to_lin_vec(mean_rgb[[nb for nb, _ in bright_nbs]] / 255.0) - d_lin[None, :]
-                best_res = 1e9
-                for i_f in range(len(f_lin)):
-                    for j_f in range(i_f, len(f_lin)):
-                        basis = f_lin[[i_f, j_f]] if j_f != i_f else f_lin[[i_f]]
-                        coef, *_ = np.linalg.lstsq(basis.T, m_lin, rcond=None)
-                        coef = np.clip(coef, 0.0, None)
-                        res_v = float(np.linalg.norm(m_lin - basis.T @ coef)) / max(float(np.linalg.norm(m_lin)), 0.02)
-                        best_res = min(best_res, res_v)
-                if best_res > 0.16:
-                    continue
+            min_bright_L = min(float(mean_L[nb]) for nb, _ in bright_nbs)
 
-            # Verify `m` bridges two ends of dark ink: either >=2 dark neighbors, or >=2 disconnected contact arcs with D
-            bridges_dark = len(dark_nbs) >= 2
-            best_d = max(dark_nbs, key=lambda t: (int(areas[t[0]]), t[1]))[0]
-            if not bridges_dark and areas[best_d] >= 80:
-                if boxes_p1 is None:
-                    boxes_p1 = ndi.find_objects(cur + 1)
-                sl_m = boxes_p1[m] if m < len(boxes_p1) else None
-                if sl_m is not None:
-                    y0 = max(0, sl_m[0].start - 1)
-                    y1 = min(h2, sl_m[0].stop + 1)
-                    x0 = max(0, sl_m[1].start - 1)
-                    x1 = min(w2, sl_m[1].stop + 1)
-                    sub = cur[y0:y1, x0:x1]
-                    m_sub = sub == m
-                    d_sub = sub == best_d
-                    touch_d = d_sub & (
-                        np.pad(m_sub[1:, :], ((0, 1), (0, 0)), constant_values=False)
-                        | np.pad(m_sub[:-1, :], ((1, 0), (0, 0)), constant_values=False)
-                        | np.pad(m_sub[:, 1:], ((0, 0), (0, 1)), constant_values=False)
-                        | np.pad(m_sub[:, :-1], ((0, 0), (1, 0)), constant_values=False)
-                    )
-                    if int(touch_d.sum()) >= 2:
-                        n_arc = int(sk_label(touch_d.astype(np.uint8), connectivity=2).max())
-                        bridges_dark = n_arc >= 2
+            # Linear-RGB convex bleach-cone residual: measures how purely `m` is an optical subpixel-coverage mix
+            # `C_m^lin = (1 - sum c_i) C_D^lin + sum c_i C_Fi^lin` of dark ink `D` and its bright flanks!
+            d_lin = _srgb_to_lin_vec(core_rgb[[best_d]] / 255.0)[0]
+            m_lin = _srgb_to_lin_vec(mean_rgb[[m]] / 255.0)[0] - d_lin
+            f_lin = _srgb_to_lin_vec(mean_rgb[[nb for nb, _ in bright_nbs]] / 255.0) - d_lin[None, :]
+            m_norm = max(float(np.linalg.norm(m_lin)), 0.02)
+            best_res = 1e9
+            best_sumc = 0.0
+            for i_f in range(len(f_lin)):
+                for j_f in range(i_f, len(f_lin)):
+                    basis = f_lin[[i_f, j_f]] if j_f != i_f else f_lin[[i_f]]
+                    coef, *_ = np.linalg.lstsq(basis.T, m_lin, rcond=None)
+                    coef = np.clip(coef, 0.0, None)
+                    sc = float(coef.sum())
+                    if sc > 0.94:
+                        coef = coef * (0.94 / sc)
+                        sc = 0.94
+                    res_v = float(np.linalg.norm(m_lin - basis.T @ coef)) / m_norm
+                    if res_v < best_res:
+                        best_res = res_v
+                        best_sumc = sc
 
-            if bridges_dark:
+            # Path A: 2-end dark-ink bridge closure (repairs bleached pinches between two dark-ink contacts)
+            is_bridge_cand = (
+                int(areas[m]) <= 260
+                and np.maximum(bnd_m[m], ic_m[m]) >= 0.60
+                and ((min_bright_L >= 65.0 and lm <= min_bright_L - 12.0) or (lm <= 48.0 and float(ic_m[m]) >= 0.30))
+                and (lm <= 40.0 or best_res <= 0.16)
+            )
+            bridges_dark = False
+            if is_bridge_cand:
+                bridges_dark = len(dark_nbs) >= 2
+                if not bridges_dark and areas[best_d] >= 80:
+                    if boxes_p1 is None:
+                        boxes_p1 = ndi.find_objects(cur + 1)
+                    sl_m = boxes_p1[m] if m < len(boxes_p1) else None
+                    if sl_m is not None:
+                        y0 = max(0, sl_m[0].start - 1)
+                        y1 = min(h2, sl_m[0].stop + 1)
+                        x0 = max(0, sl_m[1].start - 1)
+                        x1 = min(w2, sl_m[1].stop + 1)
+                        sub = cur[y0:y1, x0:x1]
+                        m_sub = sub == m
+                        d_sub = sub == best_d
+                        touch_d = d_sub & (
+                            np.pad(m_sub[1:, :], ((0, 1), (0, 0)), constant_values=False)
+                            | np.pad(m_sub[:-1, :], ((1, 0), (0, 0)), constant_values=False)
+                            | np.pad(m_sub[:, 1:], ((0, 0), (0, 1)), constant_values=False)
+                            | np.pad(m_sub[:, :-1], ((0, 0), (1, 0)), constant_values=False)
+                        )
+                        if int(touch_d.sum()) >= 2:
+                            n_arc = int(sk_label(touch_d.astype(np.uint8), connectivity=2).max())
+                            bridges_dark = n_arc >= 2
+
+            # Path B: Subpixel-phase / tapering bleached-ink continuation (unifies 50%-coverage olive/brown
+            # segments of a thin black stroke back into its dark-ink anchor, eliminating dashed multi-color
+            # fragmentation while strictly protecting genuine colored lines & outer rims via res <= 0.048!).
+            is_bleached_cont = (
+                (not bridges_dark)
+                and float(r_m[m]) <= 1.12
+                and float(sk_m[m]) >= 0.20
+                and float(ic_m[m]) >= 0.52
+                and lm <= 68.0
+                and lm <= min_bright_L - 5.5
+                and best_res <= 0.048
+                and 0.04 <= best_sumc <= 0.85
+                and (
+                    (bright_w >= 0.54 * pm_f and dark_w <= 0.38 * pm_f)
+                    or (lm <= 46.0 and float(sk_m[m]) >= 0.30 and best_res <= 0.030 and bright_w >= 0.44 * pm_f)
+                )
+            )
+
+            if bridges_dark or is_bleached_cont:
                 remap[m] = best_d
                 n_closed += 1
 
@@ -3359,11 +3428,13 @@ def complete_stroke_and_rim_paths_2x(
                 cur = (sk_label(cur + 1, connectivity=1) - 1).astype(np.int32)
                 cur_n = int(cur.max()) + 1
 
-    # --- Phase 5: Sandwiched Mixture-Band Split (pixel level) ---
+    # --- Phase 5: Sandwiched Mixture-Band Split (pixel level, physics-exact & V5-line protected) ---
     cur, cur_n = _split_sandwiched_mixture_bands_2x(
         cur,
         cur_n,
         sr_clean,
+        ic_2x=ic_2x,
+        skel_2x=skel_2x,
         max_sandwich_w=float(max_sandwich_w),
         dist_dark_rim=float(dist_dark_rim),
         interior_max_w=float(interior_max_w),
@@ -3378,6 +3449,8 @@ def _split_sandwiched_mixture_bands_2x(
     n_faces: int,
     sr_clean: np.ndarray,
     *,
+    ic_2x: np.ndarray | None = None,
+    skel_2x: np.ndarray | None = None,
     max_sandwich_w: float = 6.5,
     dist_dark_rim: float = 3.6,
     interior_max_w: float = 18.0,
@@ -3390,8 +3463,10 @@ def _split_sandwiched_mixture_bands_2x(
     A rim face `R` (e.g. the green outline of 'S') may continue into the interior seam where two bright
     paints meet (yellow over cyan). There `R`'s pixels are just the optical/`4:2:0` mixture of the two
     paints (yellow + cyan = green) and form a spurious 3rd colour band. Only pixels that are (1) within
-    `max_sandwich_w` px of BOTH bright neighbours `F1`, `F2` (both non-dark) and (2) colour-colinear with the
-    `F1`-`F2` chord are handed to the nearer paint; `R`'s genuine portion against the dark background is untouched.
+    `max_sandwich_w` px of BOTH bright neighbours `F1`, `F2` (both non-dark), (2) strictly inside the
+    convex `F1`-`F2` colour chord (`t in [-0.05, 1.05]`, NEVER a dark luminance valley below both flanks),
+    and (3) not a V5 CNN-verified interior painted line (`skel_2x` / `ic_2x`) are handed to the nearer paint;
+    genuine thin dark/colored lineart and outer rims against dark backgrounds are untouched.
     """
     cur = face_id
     cur_n = int(n_faces)
@@ -3407,13 +3482,29 @@ def _split_sandwiched_mixture_bands_2x(
     inv_a = 1.0 / np.maximum(areas, 1)
     mean_rgb = np.stack([np.bincount(fl, weights=rf[:, c], minlength=cur_n) * inv_a for c in range(3)], axis=1)
     max_rgb = np.max(mean_rgb, axis=1)
+    mean_luma = 0.299 * mean_rgb[:, 0] + 0.587 * mean_rgb[:, 1] + 0.114 * mean_rgb[:, 2]
     r_m = areas / np.maximum(perim_arr.astype(np.float64), 1.0)
     is_dark = max_rgb <= 60.0
+
+    skel_mask_full = skel_2x if skel_2x is not None else np.zeros((h2, w2), dtype=bool)
+    ic_full = ic_2x.astype(np.float32, copy=False) if ic_2x is not None else np.zeros((h2, w2), dtype=np.float32)
+    skel_frac = (
+        np.bincount(fl, weights=skel_mask_full.astype(np.uint8).ravel(), minlength=cur_n) * inv_a
+        if skel_2x is not None
+        else np.zeros(cur_n, dtype=np.float64)
+    )
+    ic_mean = (
+        np.bincount(fl, weights=ic_full.ravel().astype(np.float64), minlength=cur_n) * inv_a
+        if ic_2x is not None
+        else np.zeros(cur_n, dtype=np.float64)
+    )
 
     adj: list[dict[int, int]] = [{} for _ in range(cur_n)]
     for u, v, w_uv in zip(ea.tolist(), eb.tolist(), w_arr.tolist()):
         adj[u][v] = w_uv
         adj[v][u] = w_uv
+
+    touches_dark = np.array([any(is_dark[nb] for nb in adj[i]) for i in range(cur_n)], dtype=bool)
 
     sr_f = sr_clean.astype(np.float32)
     out = cur.copy()
@@ -3421,6 +3512,12 @@ def _split_sandwiched_mixture_bands_2x(
     cands = np.nonzero((areas >= 12) & (r_m <= 2.2) & (~is_dark) & (max_rgb >= 90.0))[0].tolist()
     boxes = ndi.find_objects(cur + 1) if cands else []
     for r in cands:
+        # Interior CNN-verified painted strokes (not an outer dark-background glow rim) must never be chopped into beads
+        is_interior_line = (not touches_dark[r]) and (
+            (skel_frac[r] >= 0.25) or (ic_mean[r] >= 0.48 and skel_frac[r] >= 0.12)
+        )
+        if is_interior_line:
+            continue
         nbs = [nb for nb, w_rn in adj[r].items() if (not is_dark[nb]) and max_rgb[nb] >= 110.0 and areas[nb] >= 80 and w_rn >= 6]
         if len(nbs) < 2:
             continue
@@ -3433,6 +3530,9 @@ def _split_sandwiched_mixture_bands_2x(
         sub = cur[y0:y1, x0:x1]
         m_r = sub == r
         pix = sr_f[y0:y1, x0:x1]
+        l_pix = 0.299 * pix[..., 0] + 0.587 * pix[..., 1] + 0.114 * pix[..., 2]
+        sk_sub = skel_mask_full[y0:y1, x0:x1]
+        ic_sub = ic_full[y0:y1, x0:x1]
         dts = {nb: cv2.distanceTransform((sub != nb).astype(np.uint8), cv2.DIST_L2, 5) for nb in nbs}
         dark_sub = is_dark[sub]
         dist_dark = (
@@ -3450,9 +3550,15 @@ def _split_sandwiched_mixture_bands_2x(
                 v2 = float(np.dot(v, v))
                 if v2 < 40.0 * 40.0:
                     continue
-                # Per-pixel colour-colinearity is tested below; the band as a whole may be a genuine rim elsewhere
+                l_min = float(min(mean_luma[f1], mean_luma[f2]))
+                # Non-rim dark valley faces (strictly darker than both bright flanks) are painted lines, not mixtures
+                if (not touches_dark[r]) and float(mean_luma[r]) < l_min - 8.0:
+                    continue
+                # Per-pixel colour-colinearity is tested below; a rim face may be darker along its outer dark-bg edge
                 t_r = float(np.dot(mean_rgb[r] - c1, v) / v2)
-                if not (-0.6 <= t_r <= 1.6):
+                if (not touches_dark[r]) and not (-0.15 <= t_r <= 1.15):
+                    continue
+                if touches_dark[r] and not (-0.6 <= t_r <= 1.6):
                     continue
                 sum_d = dts[f1] + dts[f2]
                 # Split BOTH thin seams anywhere (<= max_sandwich_w) AND deeper interior transition blobs
@@ -3461,9 +3567,32 @@ def _split_sandwiched_mixture_bands_2x(
                 if not np.any(sand):
                     continue
                 d = pix - c1
-                t_p = np.clip((d @ v) / v2, -0.2, 1.2)
+                t_raw = (d @ v) / v2
+                # Strict convex combination: an optical mixture lies BETWEEN c1 and c2 (never extrapolated past a dark edge)
+                t_p = np.clip(t_raw, 0.0, 1.0)
                 perp_p = np.linalg.norm(d - t_p[..., None] * v, axis=2)
-                ok = sand & (perp_p <= (max_perp_frac + 0.08) * math.sqrt(v2))
+                v_len = math.sqrt(v2)
+                # Physical optical mixture: inside convex chord AND NOT a dark painted valley below both bright flanks
+                ok = (
+                    sand
+                    & (t_raw >= -0.05)
+                    & (t_raw <= 1.05)
+                    & (l_pix >= l_min - 10.0)
+                    & (perp_p <= (max_perp_frac + 0.08) * v_len)
+                )
+                # Protect CNN-verified stroke spine pixels unless they are a bright, strictly interior optical mix on a dark-bg rim
+                on_cnn_line = sk_sub | (ic_sub >= 0.50)
+                if np.any(ok & on_cnn_line):
+                    if not touches_dark[r]:
+                        ok &= ~on_cnn_line
+                    else:
+                        bright_mix_ok = (
+                            (l_pix >= l_min - 5.0)
+                            & (t_raw >= 0.08)
+                            & (t_raw <= 0.92)
+                            & (perp_p <= max_perp_frac * v_len)
+                        )
+                        ok &= (~on_cnn_line) | bright_mix_ok
                 score = sum_d
                 upd = ok & (score < best_d)
                 if np.any(upd):
@@ -3472,6 +3601,10 @@ def _split_sandwiched_mixture_bands_2x(
         hit = assign >= 0
         n_hit = int(hit.sum())
         if n_hit == 0:
+            continue
+        # Anti-beading guard: never partially nibble an interior thin line into disconnected remnant beads
+        tot_r = int(m_r.sum())
+        if (not touches_dark[r]) and (skel_frac[r] >= 0.15 or ic_mean[r] >= 0.38) and n_hit < int(0.85 * tot_r):
             continue
         sub_out = out[y0:y1, x0:x1]
         sub_out[hit] = assign[hit]
@@ -4159,6 +4292,7 @@ def smooth_label_boundaries_2x(
     face_id: np.ndarray,
     n_faces: int,
     *,
+    skel_2x: np.ndarray | None = None,
     sigma: float = 1.6,
     max_own: float = 0.40,
     min_win: float = 0.50,
@@ -4172,18 +4306,59 @@ def smooth_label_boundaries_2x(
     when its own face is a clear local minority (`own < max_own`) and the winner a clear majority
     (`win >= min_win`). This removes knobs, notches, wedges and 1-2 px stair bumps on every shared boundary
     (both sides move together, so the planar partition stays gap/overlap free), while bands >= ~2 px wide,
-    hairline strokes (`r_m < protect_rm`) and small dots (`area < protect_area`) are protected.
+    hairline strokes (`r_m < protect_rm`), small dots (`area < protect_area`), local 4-connected thin necks
+    of any face, and V5 skeleton spines (`skel_2x` + their 4-connected diagonal bridges) are protected from
+    ever being severed into beads.
     Returns `(face_id, n, parent)` where `parent[new] = old` face id (colours are inherited).
     """
     cur = face_id.astype(np.int32).copy()
     n0 = int(n_faces)
     h2, w2 = cur.shape
+    sk_pad = (
+        np.pad(skel_2x.astype(bool, copy=False), 1, mode="constant", constant_values=False)
+        if skel_2x is not None
+        else None
+    )
     for _ in range(max(1, int(n_iters))):
         n_c = int(cur.max()) + 1
         areas = np.bincount(cur.ravel(), minlength=n_c)
         _, _, _, _, perim = _extract_rag_and_perim(cur, np.zeros((h2, w2), dtype=np.float32), n_c)
         r_m = areas / np.maximum(perim.astype(np.float64), 1.0)
         protected = (areas < protect_area) | (r_m < protect_rm)
+        # Pixel-level thin-neck & 4-connected skeleton protection: prevents biting through thin branches
+        # connected to large shadows (where global face r_m >= protect_rm) or breaking 4-connectivity on diagonals.
+        cp = np.pad(cur, 1, mode="edge")
+        c_n = cp[:-2, 1:-1] == cur
+        c_s = cp[2:, 1:-1] == cur
+        c_w = cp[1:-1, :-2] == cur
+        c_e = cp[1:-1, 2:] == cur
+        c_nw = cp[:-2, :-2] == cur
+        c_ne = cp[:-2, 2:] == cur
+        c_sw = cp[2:, :-2] == cur
+        c_se = cp[2:, 2:] == cur
+        # 1-px cardinal necks & 1-px diagonal L-bridges (never matches protruding bumps or thick-fill stair steps!)
+        pix_prot = (
+            ((~c_w) & (~c_e) & c_n & c_s)
+            | ((~c_n) & (~c_s) & c_w & c_e)
+            | (c_n & c_e & (~c_ne) & (~c_w) & (~c_s))
+            | (c_n & c_w & (~c_nw) & (~c_e) & (~c_s))
+            | (c_s & c_e & (~c_se) & (~c_w) & (~c_n))
+            | (c_s & c_w & (~c_sw) & (~c_e) & (~c_n))
+        )
+        if sk_pad is not None:
+            sk_c = sk_pad[1:-1, 1:-1]
+            sk_n = c_n & sk_pad[:-2, 1:-1]
+            sk_s = c_s & sk_pad[2:, 1:-1]
+            sk_w = c_w & sk_pad[1:-1, :-2]
+            sk_e = c_e & sk_pad[1:-1, 2:]
+            # Anchor V5 skeleton spine pixels + any same-face corner pixel holding two diagonal skeleton pixels 4-connected
+            pix_prot |= (
+                sk_c
+                | (sk_n & sk_e)
+                | (sk_n & sk_w)
+                | (sk_s & sk_e)
+                | (sk_s & sk_w)
+            )
         # Candidate pixels: within 2 px of a boundary
         bnd = np.zeros((h2, w2), dtype=bool)
         bnd[:-1, :] |= cur[:-1, :] != cur[1:, :]
@@ -4226,6 +4401,7 @@ def smooth_label_boundaries_2x(
         flip = (
             (own_val < max_own) & (win_val >= min_win) & (win_lab != cur_at)
             & (~protected[cur_at])
+            & (~pix_prot[ys, xs])
         )
         if not np.any(flip):
             break

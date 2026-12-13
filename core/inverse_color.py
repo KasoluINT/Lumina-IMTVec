@@ -581,6 +581,15 @@ def _palette_hue_compatible(
     """
     if maxrgb1 <= 28 and maxrgb2 <= 28:
         return True
+    # Near-black dark ink unification (e.g. `#080a08` vs `#262e16` / `#102924`) stays minimal-color across all tiers
+    if (
+        max(L1, L2) <= 27.5
+        and min(maxrgb1, maxrgb2) <= 24
+        and max(maxrgb1, maxrgb2) <= 44
+        and min(C1, C2) <= 14.0
+        and max(C1, C2) <= 20.0
+    ):
+        return True
     min_c = min(C1, C2)
     max_c = max(C1, C2)
     if max(L1, L2) > 30.0:
@@ -757,7 +766,7 @@ def consolidate_palette_jnd(
         sb = max(0.0, float(small_boost))
         aref = max(1.0, float(small_a_ref_1x))
         d_mult = max(1.0, float(disconnected_mult))
-        max_possible_thr = base_thr * (d_mult + sb)
+        max_possible_thr = (max(base_thr, 2.8) if base_thr > 0.0 else 0.0) * (d_mult + sb)
         cell_size = max(2.85 * max_possible_thr, 1.0)
         inv_cell = 1.0 / cell_size
 
@@ -790,9 +799,12 @@ def consolidate_palette_jnd(
             a_p = areas_l[pid]
             p_perim = float(perims_l[pid])
             a1x = 0.25 * a_p
-            thr_walled_embed = base_thr * (1.0 + 0.50 * (20.0 / (a1x + 20.0)))
-            thr_soft_flat = base_thr * d_mult
-            thr_disc = base_thr * (d_mult + sb * (aref / (a1x + aref)))
+            # Thin-line swatches (`r_m <= 1.35`) never weaken palette consolidation on `ultra` ("细线应该保持最少颜色")
+            p_rm = a_p / max(p_perim, 1.0)
+            p_base = max(base_thr, 2.8) if (base_thr > 0.0 and p_rm <= 1.35) else base_thr
+            thr_walled_embed = p_base * (1.0 + 0.50 * (20.0 / (a1x + 20.0)))
+            thr_soft_flat = p_base * d_mult
+            thr_disc = p_base * (d_mult + sb * (aref / (a1x + aref)))
             euclid2_max = (2.85 * thr_disc) * (2.85 * thr_disc)
 
             r_p, g_p, b_p = rgbs_l[pid]
@@ -845,6 +857,9 @@ def consolidate_palette_jnd(
 
                                 if max_rgb_p <= 28 and cl_seed_maxrgb[cid] <= 16:
                                     lim = max(thr_soft_flat, min(6.5, 2.3 * base_thr))
+                                elif max_rgb_p <= 44 and cl_seed_maxrgb[cid] <= 24 and pL <= 27.5 and pC <= 20.0 and sh_w == 0:
+                                    # Unify disconnected near-black dark-ink shades into the fewest ink colors regardless of tier
+                                    lim = max(thr_soft_flat, 6.8)
                                 elif sh_w == 0:
                                     lim = thr_disc
                                 else:
@@ -909,16 +924,18 @@ def consolidate_palette_jnd(
                         break
                     rc_mems = cl_members[rc]
                     rc_perim = float(sum(perims_l[m] for m in rc_mems))
+                    rc_rm = cl_area[rc] / max(rc_perim, 1.0)
+                    rc_base = max(base_thr, 2.8) if rc_rm <= 1.35 else base_thr
                     is_tiny_single = cl_reg_cnt[rc] <= 1 and cl_area[rc] <= 160
                     is_rare = cl_reg_cnt[rc] <= 2 and cl_area[rc] <= rare_max_a
 
                     if is_tiny_single:
-                        lim_disc = min(16.0, 5.2 * base_thr)
+                        lim_disc = min(16.0, 5.2 * rc_base)
                     elif is_rare:
-                        lim_disc = min(12.0, 4.0 * base_thr)
+                        lim_disc = min(12.0, 4.0 * rc_base)
                     else:
-                        lim_disc = min(9.2, 2.80 * base_thr)
-                    lim_walled = min(3.9, 1.30 * base_thr)
+                        lim_disc = min(9.2, 2.80 * rc_base)
+                    lim_walled = min(3.9, 1.30 * rc_base)
 
                     best_anc = -1
                     best_anc_de = 1e9
@@ -980,65 +997,105 @@ def consolidate_palette_jnd(
 
         alive_set = {cl_remap[c] for c in range(n_cl_raw)}
 
-        # --- Optional Pass 3: Exact `target_colors` Hierarchical Agglomerative Cap ---
+        # --- Optional Pass 3: Exact `target_colors` O(M^2) Incremental Heap Agglomerative Cap ---
         if target_colors is not None and len(alive_set) > int(target_colors):
-            tgt_k = max(2, int(target_colors))
-            while len(alive_set) > tgt_k:
-                al = sorted(alive_set)
-                c_rgbs = np.array(
-                    [
-                        [
-                            int(min(255, max(0, round(cl_sum_rgb[c][k] / max(cl_area[c], 1)))))
-                            for k in range(3)
-                        ]
-                        for c in al
-                    ],
-                    dtype=np.uint8,
-                )
-                c_labs = rgb_to_mesopic_cielab(c_rgbs, y_flare=y_flare, y_mesopic=y_mesopic).astype(np.float64)
-                c_Cs = np.hypot(c_labs[:, 1], c_labs[:, 2]).tolist()
-                c_Hs = (np.degrees(np.arctan2(c_labs[:, 2], c_labs[:, 1])) % 360.0).tolist()
-                c_maxrgbs = np.max(c_rgbs, axis=1).astype(int).tolist()
+            import heapq
 
-                best_pair: tuple[int, int] | None = None
-                best_cost = 1e18
-                for pass_strict in (True, False):
-                    for i in range(len(al)):
-                        ci = al[i]
-                        Li, ai, bi = float(c_labs[i, 0]), float(c_labs[i, 1]), float(c_labs[i, 2])
-                        for j in range(i + 1, len(al)):
-                            cj = al[j]
-                            Lj, aj, bj = float(c_labs[j, 0]), float(c_labs[j, 1]), float(c_labs[j, 2])
-                            if pass_strict:
-                                if any(m in cl_blocked_pals[cj] for m in cl_members[ci]):
-                                    continue
-                                if not _palette_hue_compatible(
-                                    Li, ai, bi, c_Cs[i], c_Hs[i], c_maxrgbs[i],
-                                    Lj, aj, bj, c_Cs[j], c_Hs[j], c_maxrgbs[j],
-                                    strict=False,
-                                    vivid_chroma_ratio=vivid_chroma_ratio,
-                                ):
-                                    continue
-                            de_ij = _de00(Li, ai, bi, Lj, aj, bj)
-                            min_a = min(cl_area[ci], cl_area[cj])
-                            cost = de_ij * (1.0 + 0.35 * math.log1p(min_a / 120.0))
-                            small_c, big_c = (ci, cj) if cl_area[ci] <= cl_area[cj] else (cj, ci)
-                            sh_w = 0
-                            for m_s in cl_members[small_c]:
-                                pw_s = pair_w[m_s]
-                                for m_b in cl_members[big_c]:
-                                    sh_w += pw_s.get(m_b, 0)
-                            s_per = float(sum(perims_l[m_s] for m_s in cl_members[small_c]))
-                            if sh_w >= 0.24 * max(s_per, 4.0):
-                                cost *= 2.6
-                            if cost < best_cost:
-                                best_cost = cost
-                                best_pair = (small_c, big_c)
-                    if best_pair is not None:
-                        break
-                if best_pair is None:
+            tgt_k = max(2, int(target_colors))
+            al_init = sorted(alive_set)
+
+            # Map each raw palette id to its current alive cluster id
+            pid_to_cur_cl = [cl_remap[pal_to_cl[p]] for p in range(n_pal)]
+            cl_perim_p3: dict[int, float] = {
+                c: float(sum(perims_l[m] for m in cl_members[c])) for c in al_init
+            }
+            cl_adj_w: dict[int, dict[int, int]] = {c: {} for c in al_init}
+            for p_a in range(n_pal):
+                ca = pid_to_cur_cl[p_a]
+                adj_ca = cl_adj_w[ca]
+                for p_b, w_ab in pair_w[p_a].items():
+                    cb = pid_to_cur_cl[p_b]
+                    if cb != ca:
+                        adj_ca[cb] = adj_ca.get(cb, 0) + w_ab
+
+            # Precompute cluster-level blocked set (symmetric) for O(1) strict check
+            cl_blocked_cls: dict[int, set[int]] = {c: set() for c in al_init}
+            for c in al_init:
+                bset = cl_blocked_cls[c]
+                for m_blk in cl_blocked_pals[c]:
+                    cb = pid_to_cur_cl[m_blk]
+                    if cb != c:
+                        bset.add(cb)
+                        cl_blocked_cls[cb].add(c)
+
+            init_rgbs = np.array(
+                [
+                    [int(min(255, max(0, round(cl_sum_rgb[c][k] / max(cl_area[c], 1))))) for k in range(3)]
+                    for c in al_init
+                ],
+                dtype=np.uint8,
+            )
+            init_labs = rgb_to_mesopic_cielab(init_rgbs, y_flare=y_flare, y_mesopic=y_mesopic).astype(np.float64)
+            cl_lab: dict[int, tuple[float, float, float]] = {}
+            cl_C_p3: dict[int, float] = {}
+            cl_H_p3: dict[int, float] = {}
+            cl_mrgb_p3: dict[int, int] = {}
+            cl_ver: dict[int, int] = {c: 0 for c in al_init}
+            for idx_c, c in enumerate(al_init):
+                Lc, ac_v, bc_v = float(init_labs[idx_c, 0]), float(init_labs[idx_c, 1]), float(init_labs[idx_c, 2])
+                cl_lab[c] = (Lc, ac_v, bc_v)
+                cl_C_p3[c] = math.hypot(ac_v, bc_v)
+                cl_H_p3[c] = math.degrees(math.atan2(bc_v, ac_v)) % 360.0
+                cl_mrgb_p3[c] = int(max(init_rgbs[idx_c, 0], init_rgbs[idx_c, 1], init_rgbs[idx_c, 2]))
+
+            strict_heap: list[tuple[float, int, int, int, int]] = []
+            relax_heap: list[tuple[float, int, int, int, int]] = []
+
+            def _push_pair(ci: int, cj: int) -> None:
+                Li, ai, bi = cl_lab[ci]
+                Lj, aj, bj = cl_lab[cj]
+                de_ij = _de00(Li, ai, bi, Lj, aj, bj)
+                sc_p, bc_p = (ci, cj) if cl_area[ci] <= cl_area[cj] else (cj, ci)
+                cost = de_ij * (1.0 + 0.35 * math.log1p(cl_area[sc_p] / 120.0))
+                sh_w = cl_adj_w[sc_p].get(bc_p, 0)
+                if sh_w >= 0.24 * max(cl_perim_p3[sc_p], 4.0):
+                    cost *= 2.6
+                vi, vj = cl_ver[ci], cl_ver[cj]
+                is_strict = (cj not in cl_blocked_cls[ci]) and _palette_hue_compatible(
+                    Li, ai, bi, cl_C_p3[ci], cl_H_p3[ci], cl_mrgb_p3[ci],
+                    Lj, aj, bj, cl_C_p3[cj], cl_H_p3[cj], cl_mrgb_p3[cj],
+                    strict=False,
+                    vivid_chroma_ratio=vivid_chroma_ratio,
+                )
+                if is_strict:
+                    heapq.heappush(strict_heap, (cost, sc_p, bc_p, cl_ver[sc_p], cl_ver[bc_p]))
+                else:
+                    heapq.heappush(relax_heap, (cost, sc_p, bc_p, cl_ver[sc_p], cl_ver[bc_p]))
+
+            for i in range(len(al_init)):
+                ci = al_init[i]
+                for j in range(i + 1, len(al_init)):
+                    _push_pair(ci, al_init[j])
+
+            def _pop_valid(h_arr: list[tuple[float, int, int, int, int]]) -> tuple[int, int] | None:
+                while h_arr:
+                    _, sc_p, bc_p, vs, vb = heapq.heappop(h_arr)
+                    if sc_p not in alive_set or bc_p not in alive_set:
+                        continue
+                    if cl_ver[sc_p] != vs or cl_ver[bc_p] != vb:
+                        continue
+                    return sc_p, bc_p
+                return None
+
+            while len(alive_set) > tgt_k:
+                pair = _pop_valid(strict_heap)
+                if pair is None:
+                    pair = _pop_valid(relax_heap)
+                if pair is None:
                     break
-                sc, bc = best_pair
+                sc, bc = pair
+                if cl_area[sc] > cl_area[bc]:
+                    sc, bc = bc, sc
                 alive_set.remove(sc)
                 for c in range(n_cl_raw):
                     if cl_remap[c] == sc:
@@ -1050,6 +1107,45 @@ def consolidate_palette_jnd(
                 cl_sum_rgb[bc][0] += cl_sum_rgb[sc][0]
                 cl_sum_rgb[bc][1] += cl_sum_rgb[sc][1]
                 cl_sum_rgb[bc][2] += cl_sum_rgb[sc][2]
+                cl_perim_p3[bc] += cl_perim_p3[sc]
+
+                # Merge adjacency weights incrementally
+                cl_adj_w[bc].pop(sc, None)
+                for nb, w_nb in cl_adj_w[sc].items():
+                    if nb == bc or nb not in alive_set:
+                        continue
+                    cl_adj_w[bc][nb] = cl_adj_w[bc].get(nb, 0) + w_nb
+                    cl_adj_w[nb].pop(sc, None)
+                    cl_adj_w[nb][bc] = cl_adj_w[nb].get(bc, 0) + w_nb
+                cl_adj_w[sc].clear()
+
+                # Merge blocked cluster relations
+                cl_blocked_cls[bc].discard(sc)
+                for nb_blk in list(cl_blocked_cls[sc]):
+                    if nb_blk == bc or nb_blk not in alive_set:
+                        continue
+                    cl_blocked_cls[bc].add(nb_blk)
+                    cl_blocked_cls[nb_blk].discard(sc)
+                    cl_blocked_cls[nb_blk].add(bc)
+                cl_blocked_cls[sc].clear()
+
+                # Recompute single merged cluster Lab + push updated pairs
+                inv_a = 1.0 / max(cl_area[bc], 1)
+                m_rgb = np.array(
+                    [[int(min(255, max(0, round(cl_sum_rgb[bc][k] * inv_a)))) for k in range(3)]],
+                    dtype=np.uint8,
+                )
+                m_lab = rgb_to_mesopic_cielab(m_rgb, y_flare=y_flare, y_mesopic=y_mesopic).astype(np.float64)[0]
+                Lc, ac_v, bc_v = float(m_lab[0]), float(m_lab[1]), float(m_lab[2])
+                cl_lab[bc] = (Lc, ac_v, bc_v)
+                cl_C_p3[bc] = math.hypot(ac_v, bc_v)
+                cl_H_p3[bc] = math.degrees(math.atan2(bc_v, ac_v)) % 360.0
+                cl_mrgb_p3[bc] = int(max(m_rgb[0, 0], m_rgb[0, 1], m_rgb[0, 2]))
+                cl_ver[bc] += 1
+
+                for other in alive_set:
+                    if other != bc:
+                        _push_pair(bc, other)
 
         alive_cls = sorted(alive_set)
         old_to_new = {old_c: new_i for new_i, old_c in enumerate(alive_cls)}

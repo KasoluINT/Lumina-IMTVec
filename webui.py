@@ -1,4 +1,4 @@
-"""Lumina-IMTVec · Subpixel-Vec Studio v3.1.0 WebUI Server (`python -B webui.py --port 8092`).
+"""Lumina-IMTVec · Subpixel-Vec Studio v3.1.1 WebUI Server (`python -B webui.py --port 8092`).
 
 Zero-framework multithreaded HTTP server built on Python standard library `ThreadingHTTPServer`:
   - V5 Two-Stage Line-Boundary CNN + Lightweight ONNX Adaptive Meta-Parameter Predictor (`1.37 KB`)
@@ -45,7 +45,7 @@ OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 PARENT_PROJECT = "Lumina-IMTVec"
 SUBPROJECT_NAME = "Lumina-Subpixel-Vec"
-RELEASE_VERSION = "3.1.0"
+RELEASE_VERSION = "3.1.1"
 GITHUB_REPO = "KasoluINT/Lumina-IMTVec"
 _VALID_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
@@ -339,6 +339,7 @@ def _run_vectorize_job(jid: str, src_path: Path, params: dict) -> None:
                 tol=params.get("tol"),
                 preprocess_mode=str(params.get("preprocess_mode", "auto")),
                 gap_filler_width=float(params.get("gap_filler_width", 1.0)),
+                min_region_area=float(params.get("min_region_area") or 0.0),
                 gradient_mode=str(params.get("gradient_mode", "solid")),
                 output_profile=str(params.get("output_profile", "auto")),
                 auto_params=str(params.get("auto_params", "model")),
@@ -411,7 +412,8 @@ class StudioHandler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        if not extra_headers or not any(k.lower() == "cache-control" for k in extra_headers):
+            self.send_header("Cache-Control", "no-store")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -506,7 +508,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                 with jobs_lock:
                     fname = str((jobs.get(jid) or {}).get("filename") or "image.png")
                 ct = mimetypes.guess_type(fname)[0] or "image/png"
-                self._send_bytes(200, fp.read_bytes(), ct)
+                self._send_bytes(200, fp.read_bytes(), ct, {"Cache-Control": "private, max-age=3600"})
                 return
 
             if kind == "thumb":
@@ -534,7 +536,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                     txt = _to_wireframe_svg(txt)
                 elif pure_fill:
                     txt = _strip_gap_filler(txt)
-                hdrs = {}
+                hdrs = {} if dl else {"Cache-Control": "private, max-age=3600"}
                 if dl:
                     with jobs_lock:
                         stem = Path(str((jobs.get(jid) or {}).get("filename") or jid)).stem
@@ -550,7 +552,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                 scale = int((qs.get("scale") or ["1"])[0] or "1")
                 scale = max(1, min(3, scale))
                 dl = (qs.get("download") or ["0"])[0] == "1"
-                hdrs = {}
+                hdrs = {} if dl else {"Cache-Control": "private, max-age=3600"}
                 if dl:
                     with jobs_lock:
                         stem = Path(str((jobs.get(jid) or {}).get("filename") or jid)).stem
@@ -652,6 +654,7 @@ class StudioHandler(BaseHTTPRequestHandler):
             "output_profile": fields.get("output_profile") or "auto",
             "auto_params": fields.get("auto_params") or "model",
             "gap_filler_width": float(fields.get("gap_filler_width") or "1.0"),
+            "min_region_area": float(fields.get("min_region_area") or "0.0"),
             "max_grad_rmse": _opt_float("max_grad_rmse"),
         }
 

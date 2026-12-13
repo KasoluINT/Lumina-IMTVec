@@ -210,6 +210,7 @@ def vectorize_image_subpixel(
     unmix_iters: int = 2,
     n_taubin: int = 8,
     gap_filler_width: float = 1.0,
+    min_region_area: float = 0.0,  # 0.0 = smart auto crumb cleanup; > 0 = absorb all regions < min_region_area (1x px^2)
     gradient_mode: str = "solid",  # "solid" (纯平涂渐变) | "svg_gradient" (真 SVG linear/radialGradient)
     output_profile: str = "auto",  # "auto" (solid->lumina, svg_gradient->standard) | "lumina" | "standard"
     max_grad_rmse: float | None = None,
@@ -233,7 +234,8 @@ def vectorize_image_subpixel(
     eff_rd_scale = float(tier["rd_scale"])
     eff_jnd_base = float(tier.get("jnd_base", 3.0))
     eff_pal_jnd = float(tier.get("pal_merge_jnd", 2.4))
-    if exact_target_colors is not None and exact_target_colors > 95:
+    tier_default_colors = int(COLOR_TIERS[str(tier["tier_key"])]["target_colors"])
+    if exact_target_colors is not None and exact_target_colors > max(95, tier_default_colors):
         eff_pal_jnd = min(eff_pal_jnd, 2.8 * ((95.0 / float(exact_target_colors)) ** 0.65))
     eff_a_ricco = float(tier.get("a_ricco", 16.0))
     eff_csf_gain = float(tier.get("csf_small_gain", 8.0))
@@ -361,6 +363,7 @@ def vectorize_image_subpixel(
         pal_merge_jnd=eff_pal_jnd,
         a_ricco=eff_a_ricco,
         csf_small_gain=eff_csf_gain,
+        min_region_area_px=max(0.0, float(min_region_area)),
         adaptive_cfg=adaptive_cfg if use_adaptive else None,
     )
 
