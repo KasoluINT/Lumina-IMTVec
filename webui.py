@@ -257,6 +257,17 @@ def _run_vectorize_job(jid: str, src_path: Path, params: dict) -> None:
                 return
         _update_job(jid, status="running", progress=0.02, stage="进入亚像素引擎队列...")
         try:
+            weights_dir = HERE / "weights"
+            if not (weights_dir / "line_boundary_v5.onnx").is_file() and not (
+                weights_dir / "boundary_contour_v4.onnx"
+            ).is_file():
+                raise RuntimeError(
+                    "当前目录缺少 weights/ 模型权重文件：请确认未直接解压启动增量补丁包；"
+                    "已安装旧版用户请运行 apply_patch.bat 覆盖旧目录，全新安装请下载完整包 Lumina-IMTVec-v"
+                    + RELEASE_VERSION
+                    + "-windows.zip。"
+                )
+
             def _on_prog(p: float, msg: str) -> None:
                 _update_job(jid, progress=round(float(p), 3), stage=msg)
 

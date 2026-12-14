@@ -7,6 +7,26 @@ echo ====================================================================
 echo   Lumina-IMTVec - Subpixel-Vec Studio v3.2.1 (V5 + C++17 + Lumina Native)
 echo ====================================================================
 
+:: Guardrail: detect accidental standalone launch of an incremental patch folder without weights\
+if not "%~1"=="--check-only" (
+    if not exist "%~dp0weights\line_boundary_v5.onnx" if not exist "%~dp0weights\boundary_contour_v4.onnx" (
+        echo.
+        echo [Notice] Missing weights\ ONNX models in current folder!
+        echo          This folder looks like an incremental patch ^(no-weights^), NOT a full install.
+        echo          - Already installed v3.1.x / v3.2.0? Use apply_patch.bat to update your old folder.
+        echo          - First-time install? Download Lumina-IMTVec-v3.2.1-windows.zip ^(full ~29 MB^).
+        echo.
+        if exist "%~dp0apply_patch.bat" (
+            echo Launching apply_patch.bat to help you update your existing installation...
+            echo.
+            call "%~dp0apply_patch.bat"
+            exit /b %errorlevel%
+        )
+        pause
+        exit /b 1
+    )
+)
+
 set "VENV_PY=%~dp0.venv\Scripts\python.exe"
 set "UV_EXE=%~dp0.tools\uv.exe"
 set "PY="
