@@ -1,5 +1,19 @@
 # Changelog
 
+## [3.2.1] - 2026-12-14 — 0-MB Auto-Matting, Custom Colored Die-Cut Outer Border & Standalone Post-Exit Updater
+- **0-MB Zero-Weight Automatic Background Matting (`core/auto_matting.py`, `core/vectorizer.py`, `webui.py`, `cli.py`, `index.html`)**:
+  - Adds built-in 0-MB automatic background removal reusing our existing V5 line-boundary field as an anti-leak wall (protecting same-color garments such as white dresses on white backgrounds), automatically detecting and stripping solid/near-solid/JPEG-restored backdrops, smooth studio gradients, and baked-in 2-tone fake-transparency checkerboard screenshots.
+  - Includes optional enclosed interior hole removal (gaps between arms, ribbons, hair loops, letters), Euclidean nearest-core foreground edge despill (`despill_foreground_2x`, eliminating white/gray/checkerboard AA fringes), and 2× planar-region silhouette snapping (`snap_bg_mask_to_planar_regions_2x`) with cross-boundary large-region protection.
+- **Custom Constant-Distance Colored Die-Cut Outer Border (`add_colored_outer_border_2x`, `index.html`, `cli.py`)**:
+  - Adds a WebUI toggle **「外轮廓有色厚边」** (`1–60 px` with `6/10/16/24 px` presets + native color picker, `#rrggbb` input, and 5 quick color dots) and CLI `--border-width` / `--border-color` options.
+  - Generates an exact Euclidean constant-distance outer border directly as a zero-overlap planar region in `reg_2x` (100% Lumina Layer Studio native top-level `<path fill="#rrggbb" fill-rule="evenodd" stroke="none"/>`), working on both auto-matted outputs and natively transparent PNGs.
+- **Standalone Post-Exit Updater Process (`core/updater.py`)**:
+  - Upgrades in-WebUI incremental auto-installation so `webui.py` downloads, SHA-256 verifies, and stages `patch.zip` inside `data/.update_stage/` without touching any live app file, then hands off to a completely independent detached `run_updater.py` process that waits for `webui.py` to fully exit (releasing all sockets & DLLs) before atomically replacing changed files and relaunching `webui.py`.
+- **Regression Tests (`tests/test_subpixel_v3.py`)**:
+  - 17/17 contract tests (adding 0-MB solid/white-on-white/fake-checkerboard matting + Lumina-native colored outer border verification) passing in both C++17 and pure-Python modes.
+
+---
+
 ## [3.2.0] - 2026-12-14 — Dual-Track Incremental/Full Auto-Updater, Universal Transparency Detection & WebUI Polish
 - **Dual-Track Update System: In-WebUI One-Click Incremental Auto-Update vs Manual Full Major Upgrade (`core/updater.py`, `webui.py`, `index.html`)**:
   - Splits releases cleanly into **Incremental Updates (`update_type: "incremental"`)** and **Full Major Releases (`update_type: "full"`)** driven by a lightweight static `patch_manifest.json` (~450 B, zero GitHub API rate limit) attached to GitHub Releases.

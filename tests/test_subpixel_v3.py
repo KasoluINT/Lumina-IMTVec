@@ -934,6 +934,74 @@ def test_dual_track_updater_contract() -> None:
     print("[TESTS PASS] dual-track updater (incremental vs full classification + SHA-256 + Zip-Slip + locked-DLL pending)")
 
 
+def test_zero_weight_matting_and_colored_outer_border() -> None:
+    """Verify 0-MB auto-matting (solid/white-in-white/checkerboard/gradient) & Lumina-native colored outer border."""
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+
+        # 1. White-on-white character (dark outline enclosing a pure-white torso!) + pure-white exterior + enclosed hole
+        h, w = 220, 220
+        img_w = np.full((h, w, 3), 255, dtype=np.uint8)
+        # Outer dark frame of character (rows 50..170, cols 50..170) with white shirt inside & inner enclosed white hole
+        cv2.circle(img_w, (110, 110), 62, (24, 24, 30), -1)
+        cv2.circle(img_w, (110, 110), 54, (255, 255, 255), -1)  # white garment behind dark outline -> MUST survive!
+        cv2.circle(img_w, (110, 110), 30, (235, 95, 130), -1)   # colored inner badge
+        p_w = td_p / "white_bg.png"
+        Image.fromarray(img_w, mode="RGB").save(p_w)
+
+        res_m = vectorize_image_subpixel(
+            p_w, color_tier="high", preprocess_mode="off", gap_filler_width=0.0,
+            auto_matting=True, matting_remove_holes=False, outer_border_width=12.0, outer_border_color="#ff66aa",
+        )
+        assert res_m.has_transparency is True
+        assert res_m.matting_used.startswith("solid("), f"Expected solid matting, got {res_m.matting_used}"
+        assert res_m.outer_border_width == 12.0 and res_m.outer_border_color == "#ff66aa"
+        assert 'fill="#ff66aa"' in res_m.svg_text and "<g" not in res_m.svg_text
+        ren_m = render_svg_rgba(res_m.svg_text, w, h)
+        # Corner (5,5) is >12px outside circle (dist ~ 86px) -> transparent!
+        assert int(ren_m[5, 5, 3]) == 0, "Far exterior must stay transparent"
+        # Pixel at radius 68px (6px outside 62px circle, inside 12px border!) -> opaque #ff66aa!
+        px_b = ren_m[110, 110 + 68]
+        assert int(px_b[3]) == 255 and int(px_b[0]) > 230 and int(px_b[1]) < 130 and int(px_b[2]) > 145, f"Border pixel mismatch: {px_b}"
+        # Pixel at radius 80px (18px outside 62px circle, outside 12px border!) -> transparent!
+        assert int(ren_m[110, 110 + 80, 3]) == 0, "Outside 12px border must stay transparent"
+        # White shirt inside dark outline (radius 42px) -> MUST stay opaque white!
+        px_in = ren_m[110, 110 + 42]
+        assert int(px_in[3]) == 255 and int(px_in[0]) > 240 and int(px_in[1]) > 240, f"White garment leaked: {px_in}"
+
+        # 2. Baked-in fake 2-tone checkerboard background (0 MB periodic detection)
+        yy, xx = np.mgrid[0:200, 0:200]
+        chk = (((yy // 10) + (xx // 10)) % 2 == 0)
+        img_c = np.where(chk[:, :, None], np.array([204, 204, 210], np.uint8), np.array([182, 182, 188], np.uint8))
+        cv2.circle(img_c, (100, 100), 48, (40, 120, 220), -1)
+        cv2.circle(img_c, (100, 100), 48, (20, 22, 28), 3)
+        p_c = td_p / "fake_checker.png"
+        Image.fromarray(img_c, mode="RGB").save(p_c)
+        res_c = vectorize_image_subpixel(
+            p_c, color_tier="high", preprocess_mode="off", gap_filler_width=0.0,
+            auto_matting=True, matting_remove_holes=True,
+        )
+        assert res_c.has_transparency is True and res_c.matting_used.startswith("checkerboard("), f"Expected checkerboard detection, got {res_c.matting_used}"
+        ren_c = render_svg_rgba(res_c.svg_text, 200, 200)
+        assert int(ren_c[5, 5, 3]) == 0 and int(ren_c[100, 100, 3]) == 255
+
+        # 3. Colored outer border on an ALREADY-transparent RGBA PNG (auto_matting=False!)
+        rgba = np.zeros((200, 200, 4), dtype=np.uint8)
+        cv2.circle(rgba, (100, 100), 45, (30, 180, 110, 255), -1)
+        p_a = td_p / "rgba_border.png"
+        Image.fromarray(rgba, mode="RGBA").save(p_a)
+        res_a = vectorize_image_subpixel(
+            p_a, color_tier="high", preprocess_mode="off", gap_filler_width=0.0,
+            auto_matting=False, outer_border_width=10.0, outer_border_color="#ffe680",
+        )
+        assert res_a.has_transparency is True and 'fill="#ffe680"' in res_a.svg_text
+        ren_a = render_svg_rgba(res_a.svg_text, 200, 200)
+        assert int(ren_a[5, 5, 3]) == 0
+        assert int(ren_a[100, 100 + 50, 3]) == 255 and int(ren_a[100, 100 + 50, 0]) > 235
+        assert int(ren_a[100, 100 + 62, 3]) == 0
+    print("[TESTS PASS] 0-MB auto-matting (solid + white-on-white + fake checkerboard) & Lumina colored outer border")
+
+
 if __name__ == "__main__":
     test_supported_rim_chain()
     test_rim_transition_follows_connected_evidence()
@@ -951,4 +1019,5 @@ if __name__ == "__main__":
     test_lumina_studio_native_contract()
     test_rgba_transparency_preservation()
     test_dual_track_updater_contract()
+    test_zero_weight_matting_and_colored_outer_border()
     print("ALL SUBPIXEL-VEC CONTRACT TESTS PASSED!")

@@ -1,4 +1,4 @@
-"""Lumina-IMTVec · Subpixel-Vec Studio v3.2.0 WebUI Server (`python -B webui.py --port 8092`).
+"""Lumina-IMTVec · Subpixel-Vec Studio v3.2.1 WebUI Server (`python -B webui.py --port 8092`).
 
 Zero-framework multithreaded HTTP server built on Python standard library `ThreadingHTTPServer`:
   - V5 Two-Stage Line-Boundary CNN + Lightweight ONNX Adaptive Meta-Parameter Predictor (`1.37 KB`)
@@ -51,7 +51,7 @@ OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 PARENT_PROJECT = "Lumina-IMTVec"
 SUBPROJECT_NAME = "Lumina-Subpixel-Vec"
-RELEASE_VERSION = "3.2.0"
+RELEASE_VERSION = "3.2.1"
 GITHUB_REPO = "KasoluINT/Lumina-IMTVec"
 _VALID_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
@@ -272,6 +272,11 @@ def _run_vectorize_job(jid: str, src_path: Path, params: dict) -> None:
                 output_profile=str(params.get("output_profile", "auto")),
                 auto_params=str(params.get("auto_params", "model")),
                 max_grad_rmse=params.get("max_grad_rmse"),
+                auto_matting=bool(params.get("auto_matting", False)),
+                matting_remove_holes=bool(params.get("matting_remove_holes", True)),
+                matting_tol=float(params.get("matting_tol") or 24.0),
+                outer_border_width=float(params.get("outer_border_width") or 0.0),
+                outer_border_color=str(params.get("outer_border_color") or "#ffffff"),
                 progress_cb=_on_prog,
             )
 
@@ -324,6 +329,9 @@ def _run_vectorize_job(jid: str, src_path: Path, params: dict) -> None:
                 psnr_db=psnr_db,
                 cpp_accelerated=res.cpp_accelerated,
                 has_transparency=res.has_transparency,
+                matting_used=res.matting_used,
+                outer_border_width=res.outer_border_width,
+                outer_border_color=res.outer_border_color,
                 error="",
             )
         except Exception as exc:
@@ -594,6 +602,14 @@ class StudioHandler(BaseHTTPRequestHandler):
             v = fields.get(k, "").strip()
             return float(v) if v else None
 
+        def _opt_bool(k: str, default: bool = False) -> bool:
+            if k not in fields:
+                return default
+            v = fields.get(k, "").strip().lower()
+            if not v:
+                return default
+            return v in ("1", "true", "yes", "on")
+
         params = {
             "color_tier": fields.get("color_tier") or "high",
             "target_colors": _opt_int("target_colors"),
@@ -605,6 +621,11 @@ class StudioHandler(BaseHTTPRequestHandler):
             "gap_filler_width": float(fields.get("gap_filler_width") or "1.0"),
             "min_region_area": float(fields.get("min_region_area") or "0.0"),
             "max_grad_rmse": _opt_float("max_grad_rmse"),
+            "auto_matting": _opt_bool("auto_matting", False),
+            "matting_remove_holes": _opt_bool("matting_remove_holes", True),
+            "matting_tol": float(fields.get("matting_tol") or "24.0"),
+            "outer_border_width": max(0.0, min(60.0, float(fields.get("outer_border_width") or "0.0"))),
+            "outer_border_color": str(fields.get("outer_border_color") or "#ffffff").strip(),
         }
 
         re_jid = fields.get("reprocess_job_id", "").strip()

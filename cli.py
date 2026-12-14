@@ -1,4 +1,4 @@
-"""Lumina-IMTVec · Subpixel-Vec v3.2.0 Command-Line Interface."""
+"""Lumina-IMTVec · Subpixel-Vec v3.2.1 Command-Line Interface."""
 from __future__ import annotations
 
 import argparse
@@ -11,7 +11,7 @@ from core.vectorizer import COLOR_TIERS, vectorize_image_subpixel
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="lumina-subpixel-vec",
-        description="Lumina-IMTVec · Subpixel-Vec v3.2.0 — V5 Line-Skeleton & Lumina-Native Subpixel Planar SVG Vectorizer",
+        description="Lumina-IMTVec · Subpixel-Vec v3.2.1 — V5 Line-Skeleton & Lumina-Native Subpixel Planar SVG Vectorizer",
     )
     ap.add_argument("input", type=Path, help="Input raster image (PNG/JPG/WebP)")
     ap.add_argument("-o", "--output", type=Path, default=None, help="Output SVG path (default: <input>.svg)")
@@ -43,6 +43,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--preprocess", choices=["auto", "light", "heavy", "off"], default="auto", help="Preprocess mode")
     ap.add_argument("--tol", type=float, default=None, help="Optional curve fitting tolerance override")
+    ap.add_argument("--auto-matting", action="store_true", help="Enable 0-MB V5-wall automatic background removal")
+    ap.add_argument("--keep-holes", action="store_true", help="Keep enclosed interior background holes during auto-matting")
+    ap.add_argument("--matting-tol", type=float, default=24.0, help="Color tolerance (6..64) for zero-weight auto-matting")
+    ap.add_argument("--border-width", type=float, default=0.0, help="Uniform colored die-cut outer border width in 1x px (0..60)")
+    ap.add_argument("--border-color", type=str, default="#ffffff", help="Custom #rrggbb hex color for outer border")
     args = ap.parse_args(argv)
 
     inp = args.input.resolve()
@@ -62,6 +67,11 @@ def main(argv: list[str] | None = None) -> int:
         gradient_mode=args.gradient,
         output_profile=args.profile,
         auto_params=args.auto_params,
+        auto_matting=bool(args.auto_matting),
+        matting_remove_holes=not bool(args.keep_holes),
+        matting_tol=float(args.matting_tol),
+        outer_border_width=float(args.border_width),
+        outer_border_color=str(args.border_color),
     )
     out.write_text(res.svg_text, encoding="utf-8")
     print(

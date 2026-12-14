@@ -21,6 +21,14 @@ import numpy as np
 from PIL import Image
 
 from .adaptive_params import MetaParams, resolve_adaptive_config
+from .auto_matting import (
+    add_colored_outer_border_2x,
+    compute_zero_weight_bg_mask_1x,
+    despill_foreground_2x,
+    hex_to_rgb_u8,
+    normalize_hex_color,
+    snap_bg_mask_to_planar_regions_2x,
+)
 from .boundary_net_v4 import infer_v4_field_onnx
 from .cavity_color import srgb_to_toe_oklab
 from .deblur_quant import segment_unified_planar_2x
@@ -121,6 +129,9 @@ class SubpixelVectorResult:
     adaptive_source: str = "off"
     w_stroke_2x: float = 3.2
     output_profile: str = "lumina"
+    matting_used: str = "off"
+    outer_border_width: float = 0.0
+    outer_border_color: str = ""
 
 
 def _sample_primitives_xy(start: tuple[float, float], prims: list[tuple]) -> list[tuple[float, float]]:
@@ -218,6 +229,11 @@ def vectorize_image_subpixel(
     auto_params: str = "model",  # "off" | "heuristic" | "model" (auto-falls back to heuristic if ONNX missing)
     meta_override: MetaParams | None = None,
     meta_onnx_path: Path | None = None,
+    auto_matting: bool = False,  # 0-MB V5-boundary-guided solid/gradient/checkerboard background removal
+    matting_remove_holes: bool = True,  # also punch out enclosed background holes when auto_matting=True
+    matting_tol: float = 24.0,  # RGB tolerance for zero-weight auto-matting (6..64)
+    outer_border_width: float = 0.0,  # >0: uniform Euclidean colored die-cut outer border (1x px, 0..60)
+    outer_border_color: str = "#ffffff",  # custom #rrggbb hex color for outer border
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> SubpixelVectorResult:
     """Vectorize an illustration using unified subpixel shared-boundary planar fitting."""
@@ -336,6 +352,27 @@ def vectorize_image_subpixel(
         sil_edge = (cv2.dilate(trans_1x, k3) != cv2.erode(trans_1x, k3)).astype(np.float32)
         v4.boundary = np.maximum(v4.boundary, sil_edge * 0.96)
 
+    # 2a. Optional Zero-Weight (0 MB) Automatic Background Matting (solid / smooth gradient / fake checkerboard)
+    auto_bg_1x: np.ndarray | None = None
+    matting_used = "off"
+    if bool(auto_matting) and trans_2x is None:
+        _prog(0.32, "执行 0 MB V5 边界防漏自动抠图与前景去溢色...")
+        bg_1x_cand, matting_used = compute_zero_weight_bg_mask_1x(
+            clean_1x,
+            v4.boundary,
+            remove_holes=bool(matting_remove_holes),
+            tol_rgb=float(matting_tol),
+        )
+        if bool(np.any(bg_1x_cand)):
+            auto_bg_1x = bg_1x_cand
+            bg_2x_init = cv2.resize(auto_bg_1x.astype(np.uint8), (w2, h2), interpolation=cv2.INTER_NEAREST) > 0
+            sr_2x = despill_foreground_2x(sr_2x, bg_2x_init, max_dist_2x=5.0)
+            k3 = np.ones((3, 3), dtype=np.uint8)
+            sil_m = (cv2.dilate(auto_bg_1x.astype(np.uint8), k3) != cv2.erode(auto_bg_1x.astype(np.uint8), k3)).astype(
+                np.float32
+            )
+            v4.boundary = np.maximum(v4.boundary, sil_m * 0.92)
+
     # 2b. Scale- & Quality-Adaptive Parameter Resolution (Tier 1 heuristic / Tier 2 ONNX residual model)
     adaptive_cfg = resolve_adaptive_config(
         clean_1x,
@@ -369,11 +406,35 @@ def vectorize_image_subpixel(
         adaptive_cfg=adaptive_cfg if use_adaptive else None,
     )
 
+    # 3a. Snap auto-matting mask cleanly to 2x planar regions & optionally grow constant-distance colored outer border
+    if auto_bg_1x is not None and bool(np.any(auto_bg_1x)):
+        trans_2x = snap_bg_mask_to_planar_regions_2x(reg_2x, auto_bg_1x)
+
+    eff_border_w = max(0.0, min(60.0, float(outer_border_width or 0.0)))
+    eff_border_col = normalize_hex_color(outer_border_color, default="#ffffff") if eff_border_w > 0.0 else ""
+    sentinel_hex = "#ffffff"
+    applied_border_w = 0.0
+    if trans_2x is not None and bool(np.any(trans_2x)) and eff_border_w > 0.0:
+        _prog(0.56, f"生成 {eff_border_w:g}px 等距有色外描边 ({eff_border_col})...")
+        reg_2x, reg_pal, pal_hexes, trans_2x, sr_2x, v4.boundary = add_colored_outer_border_2x(
+            reg_2x,
+            reg_pal,
+            pal_hexes,
+            trans_2x,
+            sr_2x,
+            v4.boundary,
+            border_width_px=eff_border_w,
+            border_color=eff_border_col,
+        )
+        applied_border_w = eff_border_w
+        br_u, bg_u, bb_u = hex_to_rgb_u8(eff_border_col)
+        sentinel_hex = "#1c1c1c" if (0.299 * br_u + 0.587 * bg_u + 0.114 * bb_u) >= 128.0 else "#e4e4e4"
+
     # Isolate transparent exterior/holes cleanly before gradient merging & planar graph extraction
     trans_rids: set[int] = set()
     if trans_2x is not None and bool(np.any(trans_2x)):
         bg_pal_idx = len(pal_hexes)
-        pal_hexes = list(pal_hexes) + ["#ffffff"]
+        pal_hexes = list(pal_hexes) + [sentinel_hex]
         bg_rid_raw = int(reg_2x.max()) + 1
         reg_2x = np.where(trans_2x, bg_rid_raw, reg_2x).astype(np.int32)
         uniq_r, inv_r = np.unique(reg_2x, return_inverse=True)
@@ -600,4 +661,7 @@ def vectorize_image_subpixel(
         adaptive_source=str(adaptive_cfg.meta.source),
         w_stroke_2x=float(adaptive_cfg.stats.w_stroke_2x),
         output_profile=eff_profile,
+        matting_used=matting_used,
+        outer_border_width=applied_border_w,
+        outer_border_color=eff_border_col if applied_border_w > 0.0 else "",
     )

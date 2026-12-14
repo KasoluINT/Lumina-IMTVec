@@ -967,6 +967,77 @@ button, input, a {
 .switch[aria-checked="true"] { background: var(--green); }
 .switch[aria-checked="true"]::after { transform: translateX(18px); }
 
+/* Compact nested sub-panel for Auto-Matting & Colored Outer Border */
+.sub-opts {
+  padding: 2px 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--bg-cell);
+}
+.sub-check-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-footnote);
+  color: var(--label-2);
+}
+.sub-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+}
+.sub-check-label input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent-fill);
+  cursor: pointer;
+  margin: 0;
+}
+.color-ctrl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.color-picker-btn {
+  width: 28px;
+  height: 26px;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--control-border);
+  background: var(--bg-2);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.color-hex-field {
+  width: 78px !important;
+  font-family: var(--font-mono);
+  text-transform: lowercase;
+}
+.color-presets {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.color-dot {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1px solid var(--separator);
+  padding: 0;
+  cursor: pointer;
+  transition: transform var(--dur-fast) ease-out, box-shadow var(--dur-fast) ease-out;
+}
+.color-dot:hover { transform: scale(1.1); }
+.color-dot.active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
 /* Apple Disclosure Row (Advanced Overrides) */
 details.adv-details {
   position: relative;
@@ -1838,7 +1909,7 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
           <div class="doc-title-row">
             <span class="brand-badge">Lumina-IMTVec</span>
             <h1 class="doc-title" id="docTitle">Subpixel-Vec Studio</h1>
-            <button type="button" class="ver-pill" id="verPill" title="点击检查 GitHub 最新版本">v3.2.0</button>
+            <button type="button" class="ver-pill" id="verPill" title="点击检查 GitHub 最新版本">v3.2.1</button>
           </div>
           <div class="doc-sub" id="docSub">纯平涂亚像素矢量重构 · Lumina Studio 原生适配</div>
         </div>
@@ -1995,6 +2066,65 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
               </div>
               <input type="checkbox" id="gapFillerChk" class="visually-hidden" checked>
               <button type="button" class="switch" id="gapFillerSwitch" role="switch" aria-checked="true" aria-labelledby="gapFillerLbl"></button>
+            </div>
+
+            <!-- Row 2b: Zero-Weight Auto-Matting Switch -->
+            <div class="list-row">
+              <div>
+                <div class="row-title" id="autoMattingLbl">自动抠图去底</div>
+                <div class="row-sub">纯色 / 渐变 / 假棋盘格 · 0 MB 零权重</div>
+              </div>
+              <input type="checkbox" id="autoMattingChk" class="visually-hidden">
+              <button type="button" class="switch" id="autoMattingSwitch" role="switch" aria-checked="false" aria-labelledby="autoMattingLbl"></button>
+            </div>
+            <div class="sub-opts" id="mattingSubBox" hidden>
+              <div class="sub-check-row">
+                <label class="sub-check-label" for="mattingHolesChk">
+                  <input type="checkbox" id="mattingHolesChk" checked>
+                  <span>同时去除封闭内孔</span>
+                </label>
+                <span class="color-ctrl">
+                  <label for="mattingTolInput" style="font-size:var(--text-caption-2);color:var(--label-2);">容差</label>
+                  <input type="number" class="field" id="mattingTolInput" min="6" max="64" step="2" value="24" style="width:62px;">
+                </span>
+              </div>
+            </div>
+
+            <!-- Row 2c: Uniform Colored Outer Die-Cut Border -->
+            <div class="list-row">
+              <div>
+                <div class="row-title" id="outerBorderLbl">外轮廓有色厚边</div>
+                <div class="row-sub">距最外缘等距厚边 · 适配贴纸与 3D 挂件</div>
+              </div>
+              <input type="checkbox" id="outerBorderChk" class="visually-hidden">
+              <button type="button" class="switch" id="outerBorderSwitch" role="switch" aria-checked="false" aria-labelledby="outerBorderLbl"></button>
+            </div>
+            <div class="sub-opts" id="outerBorderSubBox" hidden>
+              <div class="field-row">
+                <label for="outerBorderWidth">厚边距离 (1–60 px)</label>
+                <input type="number" class="field" id="outerBorderWidth" min="1" max="60" step="1" value="10">
+              </div>
+              <div class="segmented segmented--presets" id="borderWidthPresets" role="group" aria-label="厚边距离快捷预设" style="grid-template-columns: repeat(4, 1fr);">
+                <button type="button" data-bw="6" aria-pressed="false">6 px</button>
+                <button type="button" class="active" data-bw="10" aria-pressed="true">10 px</button>
+                <button type="button" data-bw="16" aria-pressed="false">16 px</button>
+                <button type="button" data-bw="24" aria-pressed="false">24 px</button>
+              </div>
+              <div class="field-row">
+                <label for="outerBorderColorHex">厚边颜色</label>
+                <span class="color-ctrl">
+                  <input type="color" class="color-picker-btn" id="outerBorderColorPicker" value="#ffffff" aria-label="选择厚边颜色">
+                  <input type="text" class="field color-hex-field" id="outerBorderColorHex" value="#ffffff" maxlength="7" aria-label="厚边颜色十六进制值">
+                </span>
+              </div>
+              <div class="color-presets" id="borderColorPresets" role="group" aria-label="厚边快捷颜色">
+                <button type="button" class="color-dot active" data-bc="#ffffff" style="background:#ffffff;" title="纯白 #ffffff" aria-label="纯白"></button>
+                <button type="button" class="color-dot" data-bc="#141418" style="background:#141418;" title="深黑 #141418" aria-label="深黑"></button>
+                <button type="button" class="color-dot" data-bc="#ff9ec7" style="background:#ff9ec7;" title="樱粉 #ff9ec7" aria-label="樱粉"></button>
+                <button type="button" class="color-dot" data-bc="#ffe680" style="background:#ffe680;" title="奶黄 #ffe680" aria-label="奶黄"></button>
+                <button type="button" class="color-dot" data-bc="#7dd3fc" style="background:#7dd3fc;" title="天蓝 #7dd3fc" aria-label="天蓝"></button>
+              </div>
+              <div class="adv-note">对透明底 PNG 及已开启「自动抠图去底」的作品生效；输出零重叠扁平路径，直通 Lumina 3D 分层。</div>
             </div>
 
             <!-- Row 3: Preprocess Mode -->
@@ -2331,7 +2461,7 @@ document.addEventListener('click', (e) => {
 // Server info + remote GitHub update check
 let currentReleaseBuild = '';
 fetch('/api/info', { cache: 'no-store' }).then(r => r.json()).then(info => {
-  const vStr = 'v' + (info.release_version || '3.2.0');
+  const vStr = 'v' + (info.release_version || '3.2.1');
   currentReleaseBuild = String(info.release_build || '');
   $('verPill').dataset.baseVer = vStr;
   if (!$('verPill').textContent.includes('·')) $('verPill').textContent = vStr;
@@ -2456,7 +2586,7 @@ async function runIncrementalAutoUpdate() {
 
 async function checkRemoteUpdate(manual = false) {
   const pill = $('verPill');
-  const baseVer = pill.dataset.baseVer || pill.textContent.split(' ')[0] || 'v3.2.0';
+  const baseVer = pill.dataset.baseVer || pill.textContent.split(' ')[0] || 'v3.2.1';
   pill.dataset.baseVer = baseVer;
   if (manual) pill.textContent = `${baseVer} · 检查中...`;
   try {
@@ -2626,7 +2756,7 @@ document.querySelectorAll('#gradGrid button[data-grad]').forEach(b => {
   };
 });
 
-// Sync Apple role="switch" button with underlying #gapFillerChk checkbox
+// Sync Apple role="switch" buttons with underlying checkboxes
 const gapChk = $('gapFillerChk');
 const gapSwitch = $('gapFillerSwitch');
 function syncGapSwitch(checked) {
@@ -2635,6 +2765,60 @@ function syncGapSwitch(checked) {
 }
 gapSwitch.onclick = () => syncGapSwitch(!gapChk.checked);
 gapChk.onchange = () => syncGapSwitch(gapChk.checked);
+
+// Zero-weight Auto-Matting controls
+const mattingChk = $('autoMattingChk');
+const mattingSwitch = $('autoMattingSwitch');
+function syncMattingSwitch(checked) {
+  mattingChk.checked = Boolean(checked);
+  mattingSwitch.setAttribute('aria-checked', String(mattingChk.checked));
+  $('mattingSubBox').hidden = !mattingChk.checked;
+}
+mattingSwitch.onclick = () => syncMattingSwitch(!mattingChk.checked);
+mattingChk.onchange = () => syncMattingSwitch(mattingChk.checked);
+
+// Colored Outer Die-Cut Border controls
+const borderChk = $('outerBorderChk');
+const borderSwitch = $('outerBorderSwitch');
+function normalizeHex(raw) {
+  const m = String(raw || '').trim().match(/^#?([0-9a-fA-F]{6})$/);
+  return m ? ('#' + m[1].toLowerCase()) : '#ffffff';
+}
+function syncBorderSwitch(checked) {
+  borderChk.checked = Boolean(checked);
+  borderSwitch.setAttribute('aria-checked', String(borderChk.checked));
+  $('outerBorderSubBox').hidden = !borderChk.checked;
+}
+borderSwitch.onclick = () => syncBorderSwitch(!borderChk.checked);
+borderChk.onchange = () => syncBorderSwitch(borderChk.checked);
+
+function syncBorderWidth(val) {
+  const n = Math.max(1, Math.min(60, Math.round(parseFloat(val) || 10)));
+  $('outerBorderWidth').value = String(n);
+  document.querySelectorAll('#borderWidthPresets button[data-bw]').forEach(b => {
+    const active = Number(b.dataset.bw) === n;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-pressed', String(active));
+  });
+}
+$('outerBorderWidth').addEventListener('change', () => syncBorderWidth($('outerBorderWidth').value));
+document.querySelectorAll('#borderWidthPresets button[data-bw]').forEach(b => {
+  b.onclick = () => syncBorderWidth(b.dataset.bw);
+});
+
+function syncBorderColor(raw) {
+  const hx = normalizeHex(raw);
+  $('outerBorderColorPicker').value = hx;
+  $('outerBorderColorHex').value = hx;
+  document.querySelectorAll('#borderColorPresets button[data-bc]').forEach(b => {
+    b.classList.toggle('active', b.dataset.bc.toLowerCase() === hx);
+  });
+}
+$('outerBorderColorPicker').addEventListener('input', () => syncBorderColor($('outerBorderColorPicker').value));
+$('outerBorderColorHex').addEventListener('change', () => syncBorderColor($('outerBorderColorHex').value));
+document.querySelectorAll('#borderColorPresets button[data-bc]').forEach(b => {
+  b.onclick = () => syncBorderColor(b.dataset.bc);
+});
 
 document.querySelectorAll('#prepRow button[data-prep]').forEach(b => {
   b.onclick = () => {
@@ -2717,6 +2901,15 @@ async function submitJob(reprocessId = null) {
   fd.append('auto_params', 'model');
   fd.append('preprocess_mode', state.prep);
   fd.append('gap_filler_width', $('gapFillerChk').checked ? '1.0' : '0.0');
+  fd.append('auto_matting', $('autoMattingChk').checked ? '1' : '0');
+  fd.append('matting_remove_holes', $('mattingHolesChk').checked ? '1' : '0');
+  const mTol = Math.max(6, Math.min(64, Math.round(parseFloat($('mattingTolInput').value) || 24)));
+  $('mattingTolInput').value = String(mTol);
+  fd.append('matting_tol', String(mTol));
+  const bwVal = $('outerBorderChk').checked ? Math.max(1, Math.min(60, Math.round(parseFloat($('outerBorderWidth').value) || 10))) : 0;
+  const bcVal = normalizeHex($('outerBorderColorHex').value);
+  fd.append('outer_border_width', String(bwVal));
+  fd.append('outer_border_color', bcVal);
   const ti = TIER_INFO[state.tier] || TIER_INFO.high;
   const rawC = parseInt($('advColors').value, 10);
   const effC = Number.isFinite(rawC) ? Math.max(8, Math.min(256, rawC)) : ti.colors;
@@ -3006,7 +3199,10 @@ function updateDocumentHeader(rec) {
   const dim = (rec.width && rec.height) ? `${rec.width} × ${rec.height} px` : 'Lumina-IMTVec';
   const minAreaRec = Number(rec.params?.min_region_area) || 0;
   const minAreaPart = minAreaRec > 0 ? ` · ≥${formatMinArea(minAreaRec)}px²` : '';
-  $('docSub').textContent = `${dim} · ${TIER_INFO[tk]?.label || tk}档 · 纯平涂${minAreaPart}`;
+  const matPart = (rec.matting_used && rec.matting_used !== 'off') ? ' · 自动抠图' : '';
+  const bwRec = Number(rec.outer_border_width) || 0;
+  const borderPart = bwRec > 0 ? ` · ${bwRec}px有色边` : '';
+  $('docSub').textContent = `${dim} · ${TIER_INFO[tk]?.label || tk}档 · 纯平涂${minAreaPart}${matPart}${borderPart}`;
 }
 
 function loadJobIntoStage(rec) {

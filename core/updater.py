@@ -30,7 +30,7 @@ import urllib.request
 import zipfile
 from typing import Callable
 
-RELEASE_BUILD = "20261214.1"
+RELEASE_BUILD = "20261214.2"
 
 _UPDATE_CACHE_TTL_OK = 600.0
 _UPDATE_CACHE_TTL_FAIL = 15.0
@@ -400,67 +400,151 @@ def apply_patch_zip_bytes(
     }
 
 
-def _spawn_restart_helper(
+def _spawn_standalone_updater(
     app_dir: Path,
-    pending_rels: list[str],
+    stage_dir: Path,
+    zip_path: Path,
+    expected_sha256: str,
     *,
     host: str,
     port: int,
     old_pid: int,
 ) -> None:
-    """Spawn a detached helper that waits for `old_pid` to exit, swaps any `*.pending` DLLs, and relaunches WebUI."""
-    helper_code = (
-        "import os, sys, time, subprocess\n"
-        "from pathlib import Path\n"
-        f"app_dir = Path({str(app_dir)!r})\n"
-        f"pending = {list(pending_rels)!r}\n"
-        f"old_pid = {int(old_pid)}\n"
-        f"host = {str(host)!r}\n"
-        f"port = {int(port)}\n"
-        "def pid_alive(pid):\n"
-        "    if os.name == 'nt':\n"
-        "        import ctypes\n"
-        "        h = ctypes.windll.kernel32.OpenProcess(0x100000, False, pid)\n"
-        "        if not h:\n"
-        "            return False\n"
-        "        res = ctypes.windll.kernel32.WaitForSingleObject(h, 0)\n"
-        "        ctypes.windll.kernel32.CloseHandle(h)\n"
-        "        return res == 258\n"
-        "    try:\n"
-        "        os.kill(pid, 0)\n"
-        "        return True\n"
-        "    except OSError:\n"
-        "        return False\n"
-        "deadline = time.time() + 12.0\n"
-        "while time.time() < deadline and pid_alive(old_pid):\n"
-        "    time.sleep(0.15)\n"
-        "time.sleep(0.25)\n"
-        "for rel in pending:\n"
-        "    dst = app_dir / rel\n"
-        "    pend = dst.with_name(dst.name + '.pending')\n"
-        "    if pend.is_file():\n"
-        "        for _ in range(25):\n"
-        "            try:\n"
-        "                os.replace(pend, dst)\n"
-        "                break\n"
-        "            except PermissionError:\n"
-        "                time.sleep(0.2)\n"
-        "cmd = [sys.executable, '-B', str(app_dir / 'webui.py'), '--host', host, '--port', str(port)]\n"
-        "kw = {'cwd': str(app_dir)}\n"
-        "if os.name == 'nt':\n"
-        "    kw['creationflags'] = getattr(subprocess, 'CREATE_NEW_CONSOLE', 0x10) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0x200)\n"
-        "else:\n"
-        "    kw['start_new_session'] = True\n"
-        "subprocess.Popen(cmd, **kw)\n"
-    )
-    kw: dict[str, object] = {"cwd": str(app_dir)}
+    """Write & launch a completely independent detached updater script (`run_updater.py`) inside `stage_dir`.
+
+    The standalone process waits until `old_pid` (the old `webui.py`) has 100% exited and released all
+    sockets/DLLs, then atomically extracts and replaces ONLY changed whitelisted files while zero
+    application processes are running, cleans up `stage_dir`, and relaunches `webui.py`.
+    """
+    updater_script = stage_dir / "run_updater.py"
+    script_body = f"""from __future__ import annotations
+import hashlib, os, re, shutil, subprocess, sys, time, zipfile
+from pathlib import Path
+
+APP_DIR = Path({str(app_dir)!r}).resolve()
+STAGE_DIR = Path({str(stage_dir)!r}).resolve()
+ZIP_PATH = Path({str(zip_path)!r}).resolve()
+EXPECTED_SHA = {str(expected_sha256).lower()!r}
+OLD_PID = {int(old_pid)}
+HOST = {str(host)!r}
+PORT = {int(port)}
+
+PROTECTED_TOP = {set(_PROTECTED_TOP)!r}
+SKIP_META = {set(_SKIP_PATCH_META)!r}
+ALLOWED_FILES = {set(_ALLOWED_TOP_FILES)!r}
+ALLOWED_DIRS = {set(_ALLOWED_TOP_DIRS)!r}
+
+def sha256_bytes(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest().lower()
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open('rb') as f:
+        for ch in iter(lambda: f.read(1 << 20), b''):
+            h.update(ch)
+    return h.hexdigest().lower()
+
+def pid_alive(pid: int) -> bool:
+    if os.name == 'nt':
+        import ctypes
+        h = ctypes.windll.kernel32.OpenProcess(0x100000, False, pid)
+        if not h:
+            return False
+        res = ctypes.windll.kernel32.WaitForSingleObject(h, 0)
+        ctypes.windll.kernel32.CloseHandle(h)
+        return res == 258
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+def validate_member(name: str) -> str:
+    raw = str(name or '').replace('\\\\', '/')
+    if not raw or raw.endswith('/'):
+        return ''
+    if raw.startswith('/') or re.match(r'^[A-Za-z]:', raw):
+        raise ValueError(f'absolute path: {{name}}')
+    parts = [p for p in raw.split('/') if p]
+    if any(p in ('.', '..') for p in parts):
+        raise ValueError(f'path traversal: {{name}}')
+    top = parts[0]
+    if top in PROTECTED_TOP:
+        raise ValueError(f'protected path: {{name}}')
+    if len(parts) == 1 and top in SKIP_META:
+        return ''
+    if len(parts) == 1:
+        if top not in ALLOWED_FILES:
+            raise ValueError(f'unexpected file: {{name}}')
+        return top
+    if top not in ALLOWED_DIRS:
+        raise ValueError(f'unexpected dir: {{name}}')
+    if '__pycache__' in parts or parts[-1].endswith(('.pyc', '.pyo', '.pdb')):
+        return ''
+    return '/'.join(parts)
+
+def main() -> int:
+    # 1. Wait until old webui.py process completely exits and releases DLLs + port
+    deadline = time.time() + 15.0
+    while time.time() < deadline and pid_alive(OLD_PID):
+        time.sleep(0.15)
+    time.sleep(0.25)
+
+    # 2. Verify SHA-256 and atomically replace changed files with zero processes holding locks
+    raw_zip = ZIP_PATH.read_bytes()
+    if EXPECTED_SHA and sha256_bytes(raw_zip) != EXPECTED_SHA:
+        raise RuntimeError('SHA-256 mismatch in standalone updater')
+
+    with zipfile.ZipFile(ZIP_PATH, 'r') as zf:
+        for info in zf.infolist():
+            rel = validate_member(info.filename)
+            if not rel:
+                continue
+            dst = (APP_DIR / rel).resolve()
+            dst.relative_to(APP_DIR)
+            data = zf.read(info.filename)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.is_file() and sha256_file(dst) == sha256_bytes(data):
+                continue
+            tmp = dst.with_name(dst.name + '.upd_tmp')
+            tmp.write_bytes(data)
+            for _ in range(25):
+                try:
+                    os.replace(tmp, dst)
+                    break
+                except PermissionError:
+                    time.sleep(0.2)
+            else:
+                tmp.unlink(missing_ok=True)
+
+    # 3. Relaunch updated webui.py cleanly
+    cmd = [sys.executable, '-B', str(APP_DIR / 'webui.py'), '--host', HOST, '--port', str(PORT)]
+    kw = {{'cwd': str(APP_DIR)}}
+    if os.name == 'nt':
+        kw['creationflags'] = getattr(subprocess, 'CREATE_NEW_CONSOLE', 0x10) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0x200)
+    else:
+        kw['start_new_session'] = True
+    subprocess.Popen(cmd, **kw)
+
+    # 4. Best-effort cleanup of zip (leave directory cleanup harmless)
+    try:
+        ZIP_PATH.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return 0
+
+if __name__ == '__main__':
+    raise SystemExit(main())
+"""
+    updater_script.write_text(script_body, encoding="utf-8")
+    kw: dict[str, object] = {"cwd": str(stage_dir)}
     if os.name == "nt":
         kw["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0x8) | getattr(
             subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200
         )
     else:
         kw["start_new_session"] = True
-    subprocess.Popen([sys.executable, "-B", "-c", helper_code], **kw)  # type: ignore[arg-type]
+    subprocess.Popen([sys.executable, "-B", str(updater_script)], **kw)  # type: ignore[arg-type]
 
 
 def get_install_status() -> dict[str, object]:
@@ -550,24 +634,50 @@ def start_incremental_update(
             if has_running_jobs():
                 raise RuntimeError("检测到新提交的矢量化任务正在运行，已安全取消本次自动更新")
 
-            _set_install_state(state="installing", progress=0.82, message="正在原地替换更新文件（保留模型与历史记录）...")
-            res = apply_patch_zip_bytes(zip_bytes, app_dir, expected_sha256=sha)
-            pending_list = list(res["pending"])  # type: ignore[arg-type]
+            # Verify SHA-256 & all zip entries BEFORE exiting or touching any file in app_dir!
+            actual_sha = _sha256_bytes(zip_bytes).lower()
+            if sha and actual_sha != sha.strip().lower():
+                raise ValueError(f"增量包 SHA-256 校验失败（期望 {sha[:12]}…，实际 {actual_sha[:12]}…）")
+            n_upd = 0
+            n_skip = 0
+            root_res = app_dir.resolve()
+            with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+                for zinfo in zf.infolist():
+                    rel = validate_patch_member(zinfo.filename)
+                    if not rel:
+                        continue
+                    dst = (root_res / rel).resolve()
+                    dst.relative_to(root_res)
+                    data_m = zf.read(zinfo.filename)
+                    if dst.is_file() and _sha256_file(dst).lower() == _sha256_bytes(data_m).lower():
+                        n_skip += 1
+                    else:
+                        n_upd += 1
+            if n_upd + n_skip == 0:
+                raise ValueError("增量更新包为空，未包含可安装文件")
+
+            _set_install_state(state="installing", progress=0.84, message="校验通过，正在交由独立更新进程接管替换...")
+            stage_dir = app_dir / "data" / ".update_stage"
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            zip_stage = stage_dir / "patch.zip"
+            zip_stage.write_bytes(zip_bytes)
 
             _set_install_state(
                 state="restarting",
                 progress=0.95,
                 message=(
-                    f"已更新 {res['updated']} 个文件（跳过 {res['skipped']} 个未变更文件），正在自动重启服务..."
+                    f"独立更新进程已就绪（将更新 {n_upd} 个文件、跳过 {n_skip} 个未变更文件），正在退出并自动替换重启..."
                 ),
-                updated_files=res["updated"],
-                skipped_files=res["skipped"],
-                pending_files=len(pending_list),
+                updated_files=n_upd,
+                skipped_files=n_skip,
+                pending_files=0,
             )
 
-            _spawn_restart_helper(
+            _spawn_standalone_updater(
                 app_dir,
-                pending_list,
+                stage_dir,
+                zip_stage,
+                actual_sha,
                 host=host,
                 port=port,
                 old_pid=os.getpid(),

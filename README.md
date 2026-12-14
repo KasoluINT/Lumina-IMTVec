@@ -1,8 +1,8 @@
-# Lumina-IMTVec · Subpixel-Vec (v3.2.0)
+# Lumina-IMTVec · Subpixel-Vec (v3.2.1)
 
-**Lumina-IMTVec v3.2.0**（下级工程：`Lumina-Subpixel-Vec`）是面向动漫插画、平涂立绘与 **Lumina Layer Studio（3D 多色浮雕/透光片）** 深度适配的**亚像素共享边界平面矢量化引擎**。
+**Lumina-IMTVec v3.2.1**（下级工程：`Lumina-Subpixel-Vec`）是面向动漫插画、平涂立绘与 **Lumina Layer Studio（3D 多色浮雕/透光片）** 深度适配的**亚像素共享边界平面矢量化引擎**。
 
-v3.2.0 基于 **V5 双阶段线条骨架神经网络 (`line_boundary_v5.onnx` + `line_refiner_v5_stage2.onnx`) + 轻量级自适应元参数 ONNX 预测器 (`meta_param_predictor.onnx`, `1.37 KB`) + Real-CUGAN 包浆修复预处理**，引入**双轨更新体系（增量热更新 WebUI 内一键下载并自动安装重启 / 全量大版本手动覆盖安装）**，修复了全格式透明通道（含 `RGB+tRNS` / `L+tRNS` / `PA` / `GIF`）与棋盘格显示，并全面采用 **Apple HIG macOS 创意工作室 WebUI**，默认输出**纯平涂渐变分阶、顶层零 `<g>` 扁平共享边界 SVG**，兼顾浏览器无缝显示与 Lumina Studio 原生极速转换。
+v3.2.1 基于 **V5 双阶段线条骨架神经网络 (`line_boundary_v5.onnx` + `line_refiner_v5_stage2.onnx`) + 轻量级自适应元参数 ONNX 预测器 (`meta_param_predictor.onnx`, `1.37 KB`) + Real-CUGAN 包浆修复预处理**，新增 **0 MB 零权重自动抠图去底（纯色/渐变/假棋盘格）与等距自定义有色厚边**，采用**独立后置更新进程双轨更新体系（增量热更新 WebUI 一键自动安装重启 / 全量大版本手动覆盖安装）**，全面采用 **Apple HIG macOS 创意工作室 WebUI**，默认输出**纯平涂渐变分阶、顶层零 `<g>` 扁平共享边界 SVG**，兼顾浏览器无缝显示与 Lumina Studio 原生极速转换。
 
 ---
 
