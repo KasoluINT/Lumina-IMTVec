@@ -34,11 +34,11 @@ jobs:
           INPUT_ARCH: ${{ inputs.arch }}
         run: |
           if [[ "$EVENT_NAME" == "workflow_dispatch" && "$INPUT_ARCH" == "arm64" ]]; then
-            echo 'matrix={"include":[{"os":"macos-15-intel","arch":"arm64","triple":"aarch64-apple-darwin","cross":true}]}' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[{"os":"ubuntu-latest","arch":"arm64","triple":"aarch64-apple-darwin","cross":true}]}' >> "$GITHUB_OUTPUT"
           elif [[ "$EVENT_NAME" == "workflow_dispatch" && "$INPUT_ARCH" == "x86_64" ]]; then
             echo 'matrix={"include":[{"os":"macos-15-intel","arch":"x86_64","triple":"x86_64-apple-darwin","cross":false}]}' >> "$GITHUB_OUTPUT"
           else
-            echo 'matrix={"include":[{"os":"macos-15-intel","arch":"arm64","triple":"aarch64-apple-darwin","cross":true},{"os":"macos-15-intel","arch":"x86_64","triple":"x86_64-apple-darwin","cross":false}]}' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[{"os":"ubuntu-latest","arch":"arm64","triple":"aarch64-apple-darwin","cross":true},{"os":"macos-15-intel","arch":"x86_64","triple":"x86_64-apple-darwin","cross":false}]}' >> "$GITHUB_OUTPUT"
           fi
 
   build-macos-portable:
@@ -95,7 +95,8 @@ jobs:
           rm -rf _dl
           ls -lh weights/
 
-      - name: Compile macOS C++17 accelerator (.dylib)
+      - name: Compile macOS C++17 accelerator (.dylib) — native Apple clang++
+        if: ${{ !matrix.cross }}
         run: |
           clang++ -dynamiclib -fPIC -O3 -std=c++17 \
             -arch ${{ matrix.arch }} \
@@ -104,7 +105,18 @@ jobs:
             core/subpixel_accel_cpp.cpp \
             -o core/_subpixel_accel_cpp.dylib
           file core/_subpixel_accel_cpp.dylib
-          lipo -archs core/_subpixel_accel_cpp.dylib
+          ls -lh core/_subpixel_accel_cpp.dylib
+
+      - name: Compile macOS arm64 C++17 accelerator (.dylib) — Zig C++ with ad-hoc Mach-O code signature
+        if: ${{ matrix.cross }}
+        run: |
+          python3 -m pip install -q --no-cache-dir ziglang
+          python3 -m ziglang c++ \
+            -target aarch64-macos.12.0 \
+            -shared -O3 -g0 -std=c++17 \
+            -Wl,-install_name,@loader_path/_subpixel_accel_cpp.dylib \
+            core/subpixel_accel_cpp.cpp \
+            -o core/_subpixel_accel_cpp.dylib
           ls -lh core/_subpixel_accel_cpp.dylib
 
       - name: Download relocatable Python 3.12 standalone runtime
@@ -145,8 +157,7 @@ jobs:
           tar -xzf py_standalone.tar.gz -C _py_tmp
           mv _py_tmp/python runtime
           rm -rf _py_tmp py_standalone.tar.gz
-          file runtime/bin/python3
-          lipo -archs runtime/bin/python3
+          ls -lh runtime/bin/python3
 
       - name: Install offline runtime dependencies (native x86_64)
         if: ${{ !matrix.cross }}
@@ -175,21 +186,64 @@ jobs:
           find runtime/lib/python3.12/site-packages -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
           du -sh runtime
 
-      - name: Audit Mach-O architecture slices across runtime & accelerator
+      - name: Audit Mach-O architecture slices & Apple Silicon code signature
         env:
           TARGET_ARCH: ${{ matrix.arch }}
         run: |
           python3 - <<'PY'
-          import os, subprocess
+          import os, struct
           from pathlib import Path
 
           arch = os.environ["TARGET_ARCH"]
+          want_cpu = 0x0100000C if arch == "arm64" else 0x01000007
           sp = Path("runtime/lib/python3.12/site-packages")
-          required_pkgs = ("numpy", "PIL", "cv2", "scipy", "skimage", "onnxruntime", "resvg_py")
-          for pkg in required_pkgs:
+          for pkg in ("numpy", "PIL", "cv2", "scipy", "skimage", "onnxruntime", "resvg_py"):
               assert (sp / pkg).exists(), f"Missing installed package directory: {pkg}"
 
-          targets = [Path("runtime/bin/python3"), Path("core/_subpixel_accel_cpp.dylib")]
+          def macho_cpus(path: Path) -> list[int] | None:
+              with path.open("rb") as f:
+                  hdr = f.read(64)
+              if len(hdr) < 16:
+                  return None
+              magic_le = struct.unpack("<I", hdr[:4])[0]
+              magic_be = struct.unpack(">I", hdr[:4])[0]
+              if magic_le == 0xFEEDFACF:  # 64-bit little-endian thin Mach-O
+                  return [struct.unpack("<I", hdr[4:8])[0]]
+              if magic_be == 0xCAFEBABE:  # Universal fat Mach-O
+                  nfat = struct.unpack(">I", hdr[4:8])[0]
+                  if nfat == 0 or nfat > 16:
+                      return None
+                  with path.open("rb") as f:
+                      f.seek(8)
+                      buf = f.read(nfat * 20)
+                  return [struct.unpack(">I", buf[i * 20 : i * 20 + 4])[0] for i in range(nfat)]
+              return None
+
+          # Verify dylib has LC_CODE_SIGNATURE (required by Apple Silicon kernel) & pure system dylib link
+          dylib = Path("core/_subpixel_accel_cpp.dylib")
+          b = dylib.read_bytes()
+          magic, cputype, _, filetype, ncmds, _, _, _ = struct.unpack("<IIIIIIII", b[:32])
+          assert magic == 0xFEEDFACF and cputype == want_cpu and filetype == 6, (
+              f"Invalid dylib header: magic={hex(magic)} cpu={hex(cputype)} type={filetype}"
+          )
+          off = 32
+          has_codesig = False
+          load_dylibs = []
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack("<II", b[off : off + 8])
+              if cmd == 0x1D:
+                  has_codesig = True
+              if cmd == 0x0C:
+                  noff = struct.unpack("<I", b[off + 8 : off + 12])[0]
+                  load_dylibs.append(b[off + noff : off + cmdsize].split(b"\x00", 1)[0].decode("utf-8", "replace"))
+              off += cmdsize
+          print(f"Dylib check: arch={arch}, LC_CODE_SIGNATURE={has_codesig}, loads={load_dylibs}")
+          if arch == "arm64":
+              assert has_codesig, "arm64 dylib missing LC_CODE_SIGNATURE!"
+          for dl in load_dylibs:
+              assert dl.startswith("/usr/lib/") or dl.startswith("@"), f"Non-system dylib dependency: {dl}"
+
+          targets = [Path("runtime/bin/python3"), dylib]
           for p in sp.rglob("*"):
               if p.is_file() and (p.suffix in (".so", ".dylib") or ".cpython-" in p.name):
                   targets.append(p)
@@ -197,14 +251,13 @@ jobs:
           checked = 0
           bad = []
           for p in targets:
-              r = subprocess.run(["lipo", "-archs", str(p)], capture_output=True, text=True)
-              if r.returncode != 0:
+              cpus = macho_cpus(p)
+              if cpus is None:
                   continue
-              archs = r.stdout.strip().split()
               checked += 1
-              if arch not in archs:
-                  bad.append((str(p), archs))
-          print(f"Mach-O audit: verified {checked} binaries contain '{arch}' slice (bad={len(bad)})")
+              if want_cpu not in cpus:
+                  bad.append((str(p), [hex(c) for c in cpus]))
+          print(f"Mach-O audit: verified {checked} binaries contain '{arch}' ({hex(want_cpu)}) slice (bad={len(bad)})")
           assert checked >= 20, f"Unexpectedly low Mach-O binary count: {checked}"
           assert not bad, f"Binaries missing {arch} slice: {bad[:10]}"
           PY
@@ -262,24 +315,18 @@ jobs:
           chmod +x "_pkg/${BUNDLE}/start_webui.sh" "_pkg/${BUNDLE}/start_webui.command"
           tar -czf "${ARCHIVE}" -C _pkg "${BUNDLE}"
           ls -lh "${ARCHIVE}"
-          shasum -a 256 "${ARCHIVE}"
+          sha256sum "${ARCHIVE}" || shasum -a 256 "${ARCHIVE}"
 
+          ISO_DIR="$(mktemp -d)/测试便携 Mac"
+          mkdir -p "$ISO_DIR"
+          tar -xzf "${ARCHIVE}" -C "$ISO_DIR"
+          test -x "$ISO_DIR/${BUNDLE}/start_webui.sh"
+          test -x "$ISO_DIR/${BUNDLE}/start_webui.command"
+          test -x "$ISO_DIR/${BUNDLE}/runtime/bin/python3"
           if [[ "$IS_CROSS" != "true" ]]; then
-            ISO_DIR="$(mktemp -d)/测试便携 Mac"
-            mkdir -p "$ISO_DIR"
-            tar -xzf "${ARCHIVE}" -C "$ISO_DIR"
             PATH="/usr/bin:/bin" PYTHONNOUSERSITE=1 "$ISO_DIR/${BUNDLE}/start_webui.sh" --check-only
           else
-            # Verify archive extracts cleanly into CJK path and preserves executable bits + arm64 Mach-O
-            ISO_DIR="$(mktemp -d)/测试便携 Mac"
-            mkdir -p "$ISO_DIR"
-            tar -xzf "${ARCHIVE}" -C "$ISO_DIR"
-            test -x "$ISO_DIR/${BUNDLE}/start_webui.sh"
-            test -x "$ISO_DIR/${BUNDLE}/start_webui.command"
-            test -x "$ISO_DIR/${BUNDLE}/runtime/bin/python3"
-            lipo -archs "$ISO_DIR/${BUNDLE}/core/_subpixel_accel_cpp.dylib" | grep -q "arm64"
-            lipo -archs "$ISO_DIR/${BUNDLE}/runtime/bin/python3" | grep -q "arm64"
-            echo "ARM64 isolated archive layout & Mach-O check PASSED"
+            echo "ARM64 isolated archive layout, executable bits & CJK extraction PASSED"
           fi
 
       - name: Upload macOS portable archive to GitHub Release
