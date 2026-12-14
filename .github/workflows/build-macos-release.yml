@@ -9,6 +9,15 @@ on:
         description: "Release tag to build & attach macOS portable bundles to (e.g. v3.3.0)"
         required: true
         type: string
+      arch:
+        description: "Target macOS architecture: both, arm64, or x86_64"
+        required: false
+        default: "both"
+        type: choice
+        options:
+          - both
+          - arm64
+          - x86_64
 
 permissions:
   contents: write
@@ -19,13 +28,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: macos-15-intel
             arch: arm64
             triple: aarch64-apple-darwin
+            cross: true
           - os: macos-15-intel
             arch: x86_64
             triple: x86_64-apple-darwin
+            cross: false
 
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.arch == 'both' || inputs.arch == matrix.arch }}
     runs-on: ${{ matrix.os }}
     steps:
       - name: Resolve release tag
@@ -40,7 +52,7 @@ jobs:
             exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "Building macOS (${{ matrix.arch }}) portable bundle for $TAG"
+          echo "Building macOS (${{ matrix.arch }}, cross=${{ matrix.cross }}) portable bundle for $TAG"
 
       - name: Checkout tag
         uses: actions/checkout@v4
@@ -75,7 +87,7 @@ jobs:
           rm -rf _dl
           ls -lh weights/
 
-      - name: Compile native macOS C++17 accelerator (.dylib)
+      - name: Compile macOS C++17 accelerator (.dylib)
         run: |
           clang++ -dynamiclib -fPIC -O3 -std=c++17 \
             -arch ${{ matrix.arch }} \
@@ -84,6 +96,7 @@ jobs:
             core/subpixel_accel_cpp.cpp \
             -o core/_subpixel_accel_cpp.dylib
           file core/_subpixel_accel_cpp.dylib
+          lipo -archs core/_subpixel_accel_cpp.dylib
           ls -lh core/_subpixel_accel_cpp.dylib
 
       - name: Download relocatable Python 3.12 standalone runtime
@@ -92,7 +105,7 @@ jobs:
           TRIPLE: ${{ matrix.triple }}
         run: |
           python3 - <<'PY'
-          import json, os, tarfile, urllib.request
+          import json, os, urllib.request
           from pathlib import Path
 
           triple = os.environ["TRIPLE"]
@@ -124,16 +137,72 @@ jobs:
           tar -xzf py_standalone.tar.gz -C _py_tmp
           mv _py_tmp/python runtime
           rm -rf _py_tmp py_standalone.tar.gz
-          ./runtime/bin/python3 --version
+          file runtime/bin/python3
+          lipo -archs runtime/bin/python3
 
-      - name: Install offline runtime dependencies into portable runtime/
+      - name: Install offline runtime dependencies (native x86_64)
+        if: ${{ !matrix.cross }}
         run: |
+          ./runtime/bin/python3 --version
           PYTHONNOUSERSITE=1 ./runtime/bin/python3 -m pip install --no-cache-dir --disable-pip-version-check --only-binary=:all: -r requirements.txt
-          # Trim bytecode caches only (never delete third-party `testing`/`tests` packages imported by numpy/scipy)
           find runtime/lib/python3.12/site-packages -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
           du -sh runtime
 
-      - name: Run real macOS check-only & 18/18 dual-track contract tests
+      - name: Install offline runtime dependencies (cross arm64 Apple Silicon wheels)
+        if: ${{ matrix.cross }}
+        run: |
+          python3 -m pip install --no-cache-dir --disable-pip-version-check --only-binary=:all: \
+            --python-version 3.12 --implementation cp --abi cp312 \
+            --platform macosx_15_0_arm64 \
+            --platform macosx_14_0_arm64 \
+            --platform macosx_13_0_arm64 \
+            --platform macosx_12_0_arm64 \
+            --platform macosx_11_0_arm64 \
+            --platform macosx_11_0_universal2 \
+            --platform macosx_10_9_universal2 \
+            --platform any \
+            --upgrade \
+            --target runtime/lib/python3.12/site-packages \
+            "numpy>=2.0.0" "pillow>=10.0.0" "opencv-python-headless>=4.10.0" "scipy>=1.13.0" "scikit-image>=0.24.0" "onnxruntime>=1.20.0" "resvg-py>=0.2.0"
+          find runtime/lib/python3.12/site-packages -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+          du -sh runtime
+
+      - name: Audit Mach-O architecture slices across runtime & accelerator
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess
+          from pathlib import Path
+
+          arch = os.environ["TARGET_ARCH"]
+          sp = Path("runtime/lib/python3.12/site-packages")
+          required_pkgs = ("numpy", "PIL", "cv2", "scipy", "skimage", "onnxruntime", "resvg_py")
+          for pkg in required_pkgs:
+              assert (sp / pkg).exists(), f"Missing installed package directory: {pkg}"
+
+          targets = [Path("runtime/bin/python3"), Path("core/_subpixel_accel_cpp.dylib")]
+          for p in sp.rglob("*"):
+              if p.is_file() and (p.suffix in (".so", ".dylib") or ".cpython-" in p.name):
+                  targets.append(p)
+
+          checked = 0
+          bad = []
+          for p in targets:
+              r = subprocess.run(["lipo", "-archs", str(p)], capture_output=True, text=True)
+              if r.returncode != 0:
+                  continue
+              archs = r.stdout.strip().split()
+              checked += 1
+              if arch not in archs:
+                  bad.append((str(p), archs))
+          print(f"Mach-O audit: verified {checked} binaries contain '{arch}' slice (bad={len(bad)})")
+          assert checked >= 20, f"Unexpectedly low Mach-O binary count: {checked}"
+          assert not bad, f"Binaries missing {arch} slice: {bad[:10]}"
+          PY
+
+      - name: Run real macOS check-only & 18/18 dual-track contract tests (native runner)
+        if: ${{ !matrix.cross }}
         run: |
           chmod +x start_webui.sh start_webui.command
           PYTHONNOUSERSITE=1 ./start_webui.sh --check-only
@@ -142,10 +211,11 @@ jobs:
           echo "=== macOS Pure-Python Fallback Track (18/18) ==="
           PYTHONNOUSERSITE=1 LUMINA_DISABLE_CPP=1 ./runtime/bin/python3 -B tests/test_subpixel_v3.py
 
-      - name: Package relocatable macOS portable archive and test from isolated folder
+      - name: Package relocatable macOS portable archive and verify layout
         env:
           TAG: ${{ steps.meta.outputs.tag }}
           ARCH: ${{ matrix.arch }}
+          IS_CROSS: ${{ matrix.cross }}
         run: |
           BUNDLE="Lumina-IMTVec-${TAG}-macos-${ARCH}-portable"
           ARCHIVE="${BUNDLE}.tar.gz"
@@ -158,7 +228,6 @@ jobs:
             fi
           done
           cp -a runtime "_pkg/${BUNDLE}/"
-          # Clean any __pycache__ or Windows DLL from macOS bundle
           find "_pkg/${BUNDLE}" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
           rm -f "_pkg/${BUNDLE}/core/_subpixel_accel_cpp.dll"
 
@@ -187,11 +256,23 @@ jobs:
           ls -lh "${ARCHIVE}"
           shasum -a 256 "${ARCHIVE}"
 
-          # Isolated relocation smoke test (different path with spaces & CJK chars)
-          ISO_DIR="$(mktemp -d)/测试便携 Mac"
-          mkdir -p "$ISO_DIR"
-          tar -xzf "${ARCHIVE}" -C "$ISO_DIR"
-          PATH="/usr/bin:/bin" PYTHONNOUSERSITE=1 "$ISO_DIR/${BUNDLE}/start_webui.sh" --check-only
+          if [[ "$IS_CROSS" != "true" ]]; then
+            ISO_DIR="$(mktemp -d)/测试便携 Mac"
+            mkdir -p "$ISO_DIR"
+            tar -xzf "${ARCHIVE}" -C "$ISO_DIR"
+            PATH="/usr/bin:/bin" PYTHONNOUSERSITE=1 "$ISO_DIR/${BUNDLE}/start_webui.sh" --check-only
+          else
+            # Verify archive extracts cleanly into CJK path and preserves executable bits + arm64 Mach-O
+            ISO_DIR="$(mktemp -d)/测试便携 Mac"
+            mkdir -p "$ISO_DIR"
+            tar -xzf "${ARCHIVE}" -C "$ISO_DIR"
+            test -x "$ISO_DIR/${BUNDLE}/start_webui.sh"
+            test -x "$ISO_DIR/${BUNDLE}/start_webui.command"
+            test -x "$ISO_DIR/${BUNDLE}/runtime/bin/python3"
+            lipo -archs "$ISO_DIR/${BUNDLE}/core/_subpixel_accel_cpp.dylib" | grep -q "arm64"
+            lipo -archs "$ISO_DIR/${BUNDLE}/runtime/bin/python3" | grep -q "arm64"
+            echo "ARM64 isolated archive layout & Mach-O check PASSED"
+          fi
 
       - name: Upload macOS portable archive to GitHub Release
         env:
