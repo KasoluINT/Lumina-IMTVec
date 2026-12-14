@@ -23,21 +23,29 @@ permissions:
   contents: write
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - id: set-matrix
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ARCH: ${{ inputs.arch }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$INPUT_ARCH" == "arm64" ]]; then
+            echo 'matrix={"include":[{"os":"macos-15-intel","arch":"arm64","triple":"aarch64-apple-darwin","cross":true}]}' >> "$GITHUB_OUTPUT"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" && "$INPUT_ARCH" == "x86_64" ]]; then
+            echo 'matrix={"include":[{"os":"macos-15-intel","arch":"x86_64","triple":"x86_64-apple-darwin","cross":false}]}' >> "$GITHUB_OUTPUT"
+          else
+            echo 'matrix={"include":[{"os":"macos-15-intel","arch":"arm64","triple":"aarch64-apple-darwin","cross":true},{"os":"macos-15-intel","arch":"x86_64","triple":"x86_64-apple-darwin","cross":false}]}' >> "$GITHUB_OUTPUT"
+          fi
+
   build-macos-portable:
+    needs: plan
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: macos-15-intel
-            arch: arm64
-            triple: aarch64-apple-darwin
-            cross: true
-          - os: macos-15-intel
-            arch: x86_64
-            triple: x86_64-apple-darwin
-            cross: false
-
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.arch == 'both' || inputs.arch == matrix.arch }}
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - name: Resolve release tag
