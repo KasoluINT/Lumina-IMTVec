@@ -1909,7 +1909,7 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
           <div class="doc-title-row">
             <span class="brand-badge">Lumina-IMTVec</span>
             <h1 class="doc-title" id="docTitle">Subpixel-Vec Studio</h1>
-            <button type="button" class="ver-pill" id="verPill" title="点击检查 GitHub 最新版本">v3.2.1</button>
+            <button type="button" class="ver-pill" id="verPill" title="点击检查 GitHub 最新版本">v3.2.2</button>
           </div>
           <div class="doc-sub" id="docSub">纯平涂亚像素矢量重构 · Lumina Studio 原生适配</div>
         </div>
@@ -2129,11 +2129,11 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
 
             <!-- Row 3: Preprocess Mode -->
             <div class="list-row list-row--stack">
-              <div class="row-title">原图超分去噪</div>
-              <div class="segmented segmented--full" id="prepRow" role="group" aria-label="原图超分去噪预处理">
+              <div class="row-title">原图结构修复（零断线）</div>
+              <div class="segmented segmented--full" id="prepRow" role="group" aria-label="原图结构修复预处理">
                 <button type="button" data-prep="auto" aria-pressed="true">自动</button>
                 <button type="button" data-prep="light" aria-pressed="false">轻度</button>
-                <button type="button" data-prep="heavy" aria-pressed="false">重度</button>
+                <button type="button" data-prep="heavy" aria-pressed="false">标准</button>
                 <button type="button" data-prep="off" aria-pressed="false">关闭</button>
               </div>
             </div>
@@ -2461,7 +2461,7 @@ document.addEventListener('click', (e) => {
 // Server info + remote GitHub update check
 let currentReleaseBuild = '';
 fetch('/api/info', { cache: 'no-store' }).then(r => r.json()).then(info => {
-  const vStr = 'v' + (info.release_version || '3.2.1');
+  const vStr = 'v' + (info.release_version || '3.2.2');
   currentReleaseBuild = String(info.release_build || '');
   $('verPill').dataset.baseVer = vStr;
   if (!$('verPill').textContent.includes('·')) $('verPill').textContent = vStr;
@@ -2586,7 +2586,7 @@ async function runIncrementalAutoUpdate() {
 
 async function checkRemoteUpdate(manual = false) {
   const pill = $('verPill');
-  const baseVer = pill.dataset.baseVer || pill.textContent.split(' ')[0] || 'v3.2.1';
+  const baseVer = pill.dataset.baseVer || pill.textContent.split(' ')[0] || 'v3.2.2';
   pill.dataset.baseVer = baseVer;
   if (manual) pill.textContent = `${baseVer} · 检查中...`;
   try {

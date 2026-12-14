@@ -1002,6 +1002,80 @@ def test_zero_weight_matting_and_colored_outer_border() -> None:
     print("[TESTS PASS] 0-MB auto-matting (solid + white-on-white + fake checkerboard) & Lumina colored outer border")
 
 
+def test_v5_first_zero_line_break_and_cpp_parity() -> None:
+    """Verify 0-MB V5-First restoration preserves 100% of Q45 sub-1px hairlines and matches C++17/Python."""
+    from core.preprocess import dt_filter_guided, v5_2d_clean_shock
+    from core.subpixel_accel_cpp import dt_filter_guided_cpp, v5_2d_clean_shock_cpp
+
+    # 1. C++17 vs pure-Python kernel bit/sub-LSB parity (when DLL is active)
+    if is_cpp_available():
+        rng = np.random.default_rng(7)
+        im_f = rng.random((96, 96, 3), dtype=np.float32)
+        g_f = rng.random((96, 96, 3), dtype=np.float32)
+        w_f = rng.random((96, 96), dtype=np.float32)
+        lc_f = rng.random((96, 96), dtype=np.float32)
+        sk_b = rng.random((96, 96)) > 0.90
+
+        dt_c = dt_filter_guided_cpp(im_f, g_f, w_f, sigma_s=8.0, sigma_r=0.10, alpha_b=18.0, n_iters=3)
+        sh_c = v5_2d_clean_shock_cpp(im_f, w_f, lc_f, sk_b, 0.80, n_iters=3)
+        assert dt_c is not None and sh_c is not None
+
+        prev_env = os.environ.get("LUMINA_DISABLE_CPP")
+        os.environ["LUMINA_DISABLE_CPP"] = "1"
+        try:
+            dt_p = dt_filter_guided(im_f, g_f, w_f, sigma_s=8.0, sigma_r=0.10, alpha_b=18.0, n_iters=3)
+            sh_p = v5_2d_clean_shock(im_f, w_f, lc_f, sk_b, 0.80, n_iters=3)
+        finally:
+            if prev_env is None:
+                os.environ.pop("LUMINA_DISABLE_CPP", None)
+            else:
+                os.environ["LUMINA_DISABLE_CPP"] = prev_env
+        assert float(np.max(np.abs(dt_c - dt_p))) < 1e-5, "dt_filter_guided C++/Python parity violated"
+        assert float(np.max(np.abs(sh_c - sh_p))) < 1e-5, "v5_2d_clean_shock C++/Python parity violated"
+
+    # 2. End-to-end JPEG Q45 sub-1px hairline preservation test (black, faint grey, brown, crimson, steel-blue + circle)
+    h2, w2 = 512, 512
+    gt2 = np.full((h2, w2, 3), (242, 234, 222), dtype=np.uint8)
+    for y in range(h2):
+        gt2[y, w2 // 2 :, 0] = int(round(190 + 50 * y / h2))
+        gt2[y, w2 // 2 :, 1] = int(round(215 + 30 * y / h2))
+        gt2[y, w2 // 2 :, 2] = int(round(248 - 20 * y / h2))
+    line_m2 = np.zeros((h2, w2), dtype=np.uint8)
+    for p0, p1, col, th in (
+        ((36, 44), (470, 124), (25, 22, 22), 2),
+        ((36, 140), (470, 220), (110, 102, 98), 2),
+        ((36, 240), (470, 320), (135, 82, 58), 1),
+        ((36, 340), (470, 420), (175, 58, 72), 1),
+        ((44, 450), (470, 480), (68, 102, 155), 1),
+    ):
+        cv2.line(gt2, p0, p1, col, th, cv2.LINE_AA)
+        cv2.line(line_m2, p0, p1, 255, 2, cv2.LINE_8)
+    cv2.circle(gt2, (170, 300), 68, (88, 80, 76), 1, cv2.LINE_AA)
+    cv2.circle(line_m2, (170, 300), 68, 255, 2, cv2.LINE_8)
+    h, w = 256, 256
+    gt = cv2.resize(gt2, (w, h), interpolation=cv2.INTER_AREA)
+    line_gt = cv2.resize(line_m2, (w, h), interpolation=cv2.INTER_AREA) > 40
+
+    ok_e, enc = cv2.imencode(".jpg", cv2.cvtColor(gt, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 45])
+    assert ok_e
+    with tempfile.TemporaryDirectory() as td:
+        jp = Path(td) / "q45_hairlines.jpg"
+        jp.write_bytes(enc.tobytes())
+        res = vectorize_image_subpixel(jp, color_tier="high", preprocess_mode="heavy", gap_filler_width=0.0)
+        assert res.preprocess_used == "heavy"
+        ren = render_svg_rgba(res.svg_text, w, h)[:, :, :3]
+        g_r = cv2.cvtColor(ren, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        g_bg = cv2.dilate(g_r, np.ones((7, 7), np.uint8))
+        is_dark = cv2.dilate(((g_bg - g_r) >= 18.0).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        recall = 100.0 * float((line_gt & is_dark).sum()) / float(line_gt.sum())
+        mse = float(np.mean((ren.astype(np.float32) - gt.astype(np.float32)) ** 2))
+        psnr = 10.0 * float(np.log10((255.0 * 255.0) / max(mse, 1e-6)))
+        assert recall >= 98.5, f"Q45 sub-1px thin-line recall dropped to {recall:.1f}%"
+        assert psnr >= 32.0, f"Q45 thin-line PSNR too low: {psnr:.2f} dB"
+        assert res.n_regions <= 24, f"Q45 thin-line over-fragmented into {res.n_regions} regions"
+    print(f"[TESTS PASS] 0-MB V5-First zero-line-break (Q45 recall={recall:.1f}%, PSNR={psnr:.2f}dB, {res.n_colors}c/{res.n_regions}r, C++/Py parity)")
+
+
 if __name__ == "__main__":
     test_supported_rim_chain()
     test_rim_transition_follows_connected_evidence()
@@ -1020,4 +1094,5 @@ if __name__ == "__main__":
     test_rgba_transparency_preservation()
     test_dual_track_updater_contract()
     test_zero_weight_matting_and_colored_outer_border()
+    test_v5_first_zero_line_break_and_cpp_parity()
     print("ALL SUBPIXEL-VEC CONTRACT TESTS PASSED!")

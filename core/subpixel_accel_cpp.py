@@ -125,6 +125,25 @@ def _setup_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.mumford_shah_scielab_merge_c.restype = ctypes.c_int32
 
+    # 8. Separable O(N) Geodesic Domain Transform + V5 wall barrier
+    if hasattr(lib, "dt_filter_guided_c"):
+        lib.dt_filter_guided_c.argtypes = [
+            c_p_f32, c_p_f32, c_p_f32,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_int,
+            c_p_f32,
+        ]
+        lib.dt_filter_guided_c.restype = None
+
+    # 9. V5-Gated 2D Nearest-Clean-Side Shock (100% spine-locked)
+    if hasattr(lib, "v5_2d_clean_shock_c"):
+        lib.v5_2d_clean_shock_c.argtypes = [
+            c_p_f32, c_p_f32, c_p_f32, c_p_u8,
+            ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_int,
+            c_p_f32,
+        ]
+        lib.v5_2d_clean_shock_c.restype = None
+
 
 def build_dll(force: bool = False) -> Path:
     """Compile portable baseline x86-64 `_subpixel_accel_cpp.dll` (or `.so`) using ziglang C++17."""
@@ -622,3 +641,67 @@ def fit_all_shared_chains_cpp(
         if int(cmd4[idx_k]) > 0:
             cnt[name] = int(cmd4[idx_k])
     return fitted_fwd, fitted_rev, cnt
+
+
+def dt_filter_guided_cpp(
+    img: np.ndarray,
+    guide: np.ndarray,
+    wall: np.ndarray,
+    *,
+    sigma_s: float,
+    sigma_r: float,
+    alpha_b: float,
+    n_iters: int = 3,
+) -> np.ndarray | None:
+    lib = _get_dll()
+    if lib is None or not hasattr(lib, "dt_filter_guided_c"):
+        return None
+    img_c = np.ascontiguousarray(img, dtype=np.float32)
+    squeeze_out = img_c.ndim == 2
+    if squeeze_out:
+        img_c = img_c[:, :, None]
+    g_c = np.ascontiguousarray(guide, dtype=np.float32)
+    if g_c.ndim == 2:
+        g_c = g_c[:, :, None]
+    w_c = np.ascontiguousarray(wall, dtype=np.float32)
+    h, w, c_img = img_c.shape
+    c_guide = g_c.shape[2]
+    out = np.empty((h, w, c_img), dtype=np.float32)
+    lib.dt_filter_guided_c(
+        img_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        g_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        w_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        int(h), int(w), int(c_img), int(c_guide),
+        float(sigma_s), float(sigma_r), float(alpha_b), int(n_iters),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+    )
+    return out[:, :, 0] if squeeze_out else out
+
+
+def v5_2d_clean_shock_cpp(
+    comp: np.ndarray,
+    bnd_2x: np.ndarray,
+    lc_2x: np.ndarray,
+    skel: np.ndarray,
+    pat: float,
+    *,
+    n_iters: int = 3,
+) -> np.ndarray | None:
+    lib = _get_dll()
+    if lib is None or not hasattr(lib, "v5_2d_clean_shock_c"):
+        return None
+    c_c = np.ascontiguousarray(comp, dtype=np.float32)
+    b_c = np.ascontiguousarray(bnd_2x, dtype=np.float32)
+    l_c = np.ascontiguousarray(lc_2x, dtype=np.float32)
+    s_c = np.ascontiguousarray(skel.astype(np.uint8), dtype=np.uint8)
+    h, w = c_c.shape[:2]
+    out = np.empty((h, w, 3), dtype=np.float32)
+    lib.v5_2d_clean_shock_c(
+        c_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        b_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        l_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        s_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        int(h), int(w), float(pat), int(n_iters),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+    )
+    return out

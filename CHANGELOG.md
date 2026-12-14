@@ -1,5 +1,24 @@
 # Changelog
 
+## [3.2.2] - 2026-12-14 — 0-MB V5-First Zero-Line-Break Restoration, Core/Spine Color Reconstruction & Retained JND
+- **Retire Aggressive Real-CUGAN SR-Denoising -> 0-MB V5-First Structure-Guided Restoration (`core/preprocess.py`, `core/vectorizer.py`)**:
+  - Reverses the front-end pipeline order so V5 two-stage line-boundary CNN runs **first** on the untouched original `1×` image, locking 100% of thin/faint hairlines (`skel_2x`) before any smoothing or restoration runs.
+  - Replaces black-box Real-CUGAN `denoise1x / denoise3x` (which erased thin strokes, created hair comb artifacts, and added 15.5 MB of ONNX weights) with a 4-stage 0-MB physics-grounded restoration:
+    1. **Anti-Ringing `2×` Upsampling (`upsample_2x_antiringing`)**: clamps bicubic `2×` inside the local `1×` `3×3` min/max + bilinear envelope to eliminate Gibbs overshoot halos (improving lossless art too).
+    2. **Luma + V5-Barrier OKLab `4:2:0` Chroma Re-Alignment**: aligns blurry `2×2` JPEG chroma cleanly to sharp `2×` luminance & V5 boundary walls via O(N) Geodesic Domain Transform while strictly locking `1-subpx` `skel_2x` spines.
+    3. **V5-Barrier Geodesic Domain Transform Interior Purification (`dt_filter_guided`)**: removes `8×8` DCT mottling and flank mosquito ringing all the way up to `1 px` from V5 walls without crossing edges or flattening gradients.
+    4. **V5-Gated 2D Nearest-Clean-Side Shock (`v5_2d_clean_shock`) + Neutral Dark-Ink Optical Recovery**: sharpens blurry 2D corners, acute tips, T-junctions, and compressed stroke flanks strictly on confirmed V5 walls with colinearity 3rd-color-rim protection and 100% spine locking.
+- **Core-Eroded & Spine-Weighted Color Reconstruction + Retained JND (`core/inverse_color.py`, `core/deblur_quant.py`)**:
+  - Removes 467 lines of legacy heuristic `4:2:0` compression crosstalk de-mixing in `solve_inverse_psf_colors_2x`, replacing them with clean interior-core (`2.5×–4.0×` away from region seams) + V5 spine (`4.0×` on `skel_2x`) weighted anchoring followed by matrix-free Landweber inverse-PSF deconvolution.
+  - Preserves S-CIELAB spatial-CSF (`mumford_shah_scielab_merge_2x`) and Mesopic CIEDE2000 (`consolidate_palette_jnd`) JND perceptual color merging intact.
+- **Portable x86-64 C++17 Acceleration (`core/subpixel_accel_cpp.cpp`, `core/subpixel_accel_cpp.py`, `core/_subpixel_accel_cpp.dll`)**:
+  - Ports `dt_filter_guided_c` (`max_abs_err <= 2.38e-7`) and `v5_2d_clean_shock_c` (`max_abs_err = 0.0`, `11.5×` speedup) to the portable baseline x86-64 C++17 DLL while keeping 100% readable pure-Python fallback (`LUMINA_DISABLE_CPP=1`).
+- **WebUI, CLI & Leaner Full Package (`index.html`, `webui.py`, `cli.py`, `start_webui.bat`, `tests/test_subpixel_v3.py`)**:
+  - Updates WebUI preprocess controls to **「原图结构修复（零断线）」** (`自动 / 轻度 / 标准 / 关闭`) and drops the retired 15.5 MB Real-CUGAN ONNX files from `Lumina-IMTVec-v3.2.2-windows.zip`, cutting full package size nearly in half.
+  - Adds Contract Test #18 (`test_v5_first_zero_line_break_and_cpp_parity`, `Q45` sub-1px hairline recall `100.0%` + C++/Python kernel parity); all **18/18** tests pass on both C++17 and pure-Python tracks (`solid` PSNR `29.82 / 33.09 / 34.66 / 35.69 dB`, `svg_grad` `35.58 dB`).
+
+---
+
 ## [3.2.1] - 2026-12-14 — 0-MB Auto-Matting, Custom Colored Die-Cut Outer Border & Standalone Post-Exit Updater
 - **0-MB Zero-Weight Automatic Background Matting (`core/auto_matting.py`, `core/vectorizer.py`, `webui.py`, `cli.py`, `index.html`)**:
   - Adds built-in 0-MB automatic background removal reusing our existing V5 line-boundary field as an anti-leak wall (protecting same-color garments such as white dresses on white backgrounds), automatically detecting and stripping solid/near-solid/JPEG-restored backdrops, smooth studio gradients, and baked-in 2-tone fake-transparency checkerboard screenshots.

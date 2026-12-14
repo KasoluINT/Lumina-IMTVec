@@ -1134,12 +1134,12 @@ def segment_unified_planar_2x(
     )
     rim_parent = rim_parent[sw2_parent]
 
-    # 8. Matrix-Free Inverse-PSF Pure Color Reconstruction + O(P) Mesopic Perceptual Palette Consolidation
+    # 8. Core-Eroded & Spine-Weighted Inverse-PSF Pure Color Reconstruction + O(P) Mesopic JND Palette Consolidation
     # Colours are solved on the pre-regularization faces (true pixels) and inherited by the regularized geometry
     debleed_s = float(adaptive_cfg.debleed_scale) if adaptive_cfg is not None else 1.0
     vivid_c_ratio = float(adaptive_cfg.vivid_chroma_ratio) if adaptive_cfg is not None else 0.72
     face_rgbs = solve_inverse_psf_colors_2x(
-        pre_fid, n_pre, sr_base, sr_clean, skel_2x=None, n_iters=5, debleed_scale=debleed_s,
+        pre_fid, n_pre, sr_base, sr_clean, skel_2x=skel_field.skel_2x, n_iters=5, debleed_scale=debleed_s,
     )[rim_parent]
     if refine_halos:
         cur_fid, face_rgbs = refine_rim_contacts_2x(

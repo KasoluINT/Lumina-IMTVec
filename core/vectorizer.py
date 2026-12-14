@@ -34,7 +34,7 @@ from .cavity_color import srgb_to_toe_oklab
 from .deblur_quant import segment_unified_planar_2x
 from .line_boundary_v5 import infer_v5_field_onnx
 from .planar_graph import extract_subpixel_planar_graph
-from .preprocess import preprocess_patina_image
+from .preprocess import assess_patina_level, restore_structure_guided_2x
 from .primitive_fit import _fmt, fit_shared_chain, primitives_to_svg_d, reverse_primitives
 from .svg_gradient import build_svg_defs_and_fill_attr, fit_region_svg_fills, merge_gradient_regions_2x
 
@@ -329,17 +329,13 @@ def vectorize_image_subpixel(
                 has_transparency=True,
             )
 
-    # 1. Image Preprocessing (`core/preprocess.py`) -> clean 1x + clean 2x
-    prep = preprocess_patina_image(rgb, mode=preprocess_mode)
-    clean_1x = prep.rgb_1x
-    if prep.sr_2x is not None:
-        sr_2x = prep.sr_2x
-    else:
-        sr_2x = cv2.resize(clean_1x, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC)
-    h2, w2 = sr_2x.shape[:2]
+    # 1. Fast Patina / Compression Analysis on untouched original 1x image (<15 ms)
+    patina = assess_patina_level(rgb)
+    clean_1x = rgb
 
-    # 2. Focused 7-ch V5 Line-Boundary CNN + Stage-2 Geometric Weak-Line Rescue & De-Cloud Refiner (auto fallback to V4)
-    _prog(0.24, "推理 V5 锐利线条骨架与边界场（含二阶几何弱线补强与云雾抹除）...")
+    # 2. V5-First: Focused 7-ch V5 Line-Boundary CNN + Stage-2 Weak-Line Rescue on UNTOUCHED 1x image
+    #    (locks 100% of thin/faint hairlines BEFORE any denoising/smoothing can ever break them!)
+    _prog(0.18, "V5 先行推理原图锐利线条骨架与边界场（零断线保护）...")
     if v4_onnx_path is not None:
         v4 = infer_v4_field_onnx(clean_1x, onnx_path=v4_onnx_path)
     elif DEFAULT_V5_ONNX.is_file():
@@ -351,6 +347,12 @@ def vectorize_image_subpixel(
         k3 = np.ones((3, 3), dtype=np.uint8)
         sil_edge = (cv2.dilate(trans_1x, k3) != cv2.erode(trans_1x, k3)).astype(np.float32)
         v4.boundary = np.maximum(v4.boundary, sil_edge * 0.96)
+
+    # 2a. Zero-Weight V5-Guided 2x Structure Restoration (anti-ringing 2x + 4:2:0 chroma align + V5-barrier DT + 2D shock)
+    _prog(0.28, "执行 0 MB V5 结构化无断线修复与色域提纯...")
+    prep = restore_structure_guided_2x(clean_1x, v4, mode=preprocess_mode, patina=patina)
+    sr_2x = prep.sr_2x if prep.sr_2x is not None else cv2.resize(clean_1x, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC)
+    h2, w2 = sr_2x.shape[:2]
 
     # 2a. Optional Zero-Weight (0 MB) Automatic Background Matting (solid / smooth gradient / fake checkerboard)
     auto_bg_1x: np.ndarray | None = None

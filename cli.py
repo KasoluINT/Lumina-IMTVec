@@ -1,4 +1,4 @@
-"""Lumina-IMTVec · Subpixel-Vec v3.2.1 Command-Line Interface."""
+"""Lumina-IMTVec · Subpixel-Vec v3.2.2 Command-Line Interface."""
 from __future__ import annotations
 
 import argparse
@@ -11,7 +11,7 @@ from core.vectorizer import COLOR_TIERS, vectorize_image_subpixel
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="lumina-subpixel-vec",
-        description="Lumina-IMTVec · Subpixel-Vec v3.2.1 — V5 Line-Skeleton & Lumina-Native Subpixel Planar SVG Vectorizer",
+        description="Lumina-IMTVec · Subpixel-Vec v3.2.2 — V5-First Zero-Line-Break & Lumina-Native Subpixel Planar SVG Vectorizer",
     )
     ap.add_argument("input", type=Path, help="Input raster image (PNG/JPG/WebP)")
     ap.add_argument("-o", "--output", type=Path, default=None, help="Output SVG path (default: <input>.svg)")
@@ -41,7 +41,7 @@ def main(argv: list[str] | None = None) -> int:
         default=1.0,
         help="Underlay anti-seam stroke (>0 emits Lumina fast-strip gap-filler; 0.0 for pure zero-stroke Lumina 3D SVG)",
     )
-    ap.add_argument("--preprocess", choices=["auto", "light", "heavy", "off"], default="auto", help="Preprocess mode")
+    ap.add_argument("--preprocess", choices=["auto", "light", "heavy", "standard", "off"], default="auto", help="V5-First zero-line-break restoration mode")
     ap.add_argument("--tol", type=float, default=None, help="Optional curve fitting tolerance override")
     ap.add_argument("--auto-matting", action="store_true", help="Enable 0-MB V5-wall automatic background removal")
     ap.add_argument("--keep-holes", action="store_true", help="Keep enclosed interior background holes during auto-matting")

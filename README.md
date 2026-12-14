@@ -1,8 +1,8 @@
-# Lumina-IMTVec · Subpixel-Vec (v3.2.1)
+# Lumina-IMTVec · Subpixel-Vec (v3.2.2)
 
-**Lumina-IMTVec v3.2.1**（下级工程：`Lumina-Subpixel-Vec`）是面向动漫插画、平涂立绘与 **Lumina Layer Studio（3D 多色浮雕/透光片）** 深度适配的**亚像素共享边界平面矢量化引擎**。
+**Lumina-IMTVec v3.2.2**（下级工程：`Lumina-Subpixel-Vec`）是面向动漫插画、平涂立绘与 **Lumina Layer Studio（3D 多色浮雕/透光片）** 深度适配的**亚像素共享边界平面矢量化引擎**。
 
-v3.2.1 基于 **V5 双阶段线条骨架神经网络 (`line_boundary_v5.onnx` + `line_refiner_v5_stage2.onnx`) + 轻量级自适应元参数 ONNX 预测器 (`meta_param_predictor.onnx`, `1.37 KB`) + Real-CUGAN 包浆修复预处理**，新增 **0 MB 零权重自动抠图去底（纯色/渐变/假棋盘格）与等距自定义有色厚边**，采用**独立后置更新进程双轨更新体系（增量热更新 WebUI 一键自动安装重启 / 全量大版本手动覆盖安装）**，全面采用 **Apple HIG macOS 创意工作室 WebUI**，默认输出**纯平涂渐变分阶、顶层零 `<g>` 扁平共享边界 SVG**，兼顾浏览器无缝显示与 Lumina Studio 原生极速转换。
+v3.2.2 彻底弃用易导致细线断裂与伪影的激进 Real-CUGAN 超分去噪及旧 4:2:0 启发式去串色方案，升级为 **0 MB「V5 先行结构化重建」（无振铃 2× + 亮度引导 4:2:0 色度对齐 + V5 屏障测地线域变换 + 2D 净锚冲击锐化）+ 分区核心侵蚀/脊心加权逆 PSF 填色 + S-CIELAB & CIEDE2000 JND 感知并色**（完整包体积锐减 ~50%，支持 C++17 与纯 Python 双轨运行），内置 **0 MB 零权重自动抠图去底与等距自定义有色厚边** 及**独立后置更新进程双轨热更新体系**，采用 **Apple HIG macOS 创意工作室 WebUI**，默认输出**纯平涂渐变分阶、顶层零 `<g>` 扁平共享边界 SVG**。
 
 ---
 
@@ -23,7 +23,7 @@ v3.2.1 基于 **V5 双阶段线条骨架神经网络 (`line_boundary_v5.onnx` + 
   - 严格输出顶层扁平 `<path fill="#rrggbb" fill-rule="evenodd" stroke="none"/>`（零 `<g>`、零 `<defs>`、零 `<linearGradient>`/`<radialGradient>`、零退化零面积回路），直接命中 Lumina 原生 C++ `lumina-svg-core` 与 `_try_parse_strict_top_level_path_svg` 极速路径；
   - 默认双兼容补缝底层严格对齐 Lumina 字节级快剥模板（`qq3d-gap-filler`，`stroke-width="2"`），浏览零白缝且导入自动剥离；WebUI 同时支持一键下载 **「Lumina 零描边 SVG」**（零描边、体积减半）。
 - **双轨架构：便携 x86-64 C++17 底层加速 + 100% 保留纯 Python 参考实现**
-  - 内置零外部依赖、零 AVX 兼容风险的便携 `x86_64` C++17 加速库（`core/_subpixel_accel_cpp.dll`，仅依赖 Windows 系统 UCRT），覆盖扩散、AA 去混、F1 原子面生长、RAG 邻接、S-CIELAB Mumford-Shah 合并、平面拓扑图平滑与批量 `L/A/Q/C` 拟合 7 个稳定底层内核；全尺寸 `896×1344` 动漫海报耗时从 `~75s` 降至 **`~25.7s`**（与纯 Python 渲染一致性 `46.25 dB`）；
+  - 内置零外部依赖、零 AVX 兼容风险的便携 `x86_64` C++17 加速库（`core/_subpixel_accel_cpp.dll`，仅依赖 Windows 系统 UCRT），覆盖测地线域变换、2D 净锚冲击锐化、扩散、AA 去混、F1 原子面生长、RAG 邻接、S-CIELAB Mumford-Shah 合并、平面拓扑图平滑与批量 `L/A/Q/C` 拟合 9 个稳定底层内核；
   - 所有算法模块完整保留纯 Python 参考代码，后续迭代可随时通过环境变量 `LUMINA_DISABLE_CPP=1` 或 `LIMTVEC_DISABLE_CPP=1` 一键切换纯 Python 模式进行调试与对比验证。
 - **Apple HIG 现代 WebUI + 双轨自动更新 + CLI**
   - 支持拖拽 / `Ctrl+V` 粘贴上传、GPU 零重绘拉帘对比与真 400%+ 矢量无闪烁缩放、高对比透明棋盘格、共享拓扑线框视图、可配置「最小区块合并 (px²)」与 `自动 (0)/4/8/20` 快捷预设、可靠的历史记录管理；

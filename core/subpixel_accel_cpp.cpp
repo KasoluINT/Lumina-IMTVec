@@ -3328,3 +3328,252 @@ LUMINA_EXPORT int32_t mumford_shah_scielab_merge_c(
     return new_n;
 }
 
+// ============================================================================
+// 8. Separable O(N) Geodesic Domain Transform (Gastal-Oliveira RF) + V5 Wall
+// ============================================================================
+LUMINA_EXPORT void dt_filter_guided_c(
+    const float* img,
+    const float* guide,
+    const float* wall,
+    int h,
+    int w,
+    int c_img,
+    int c_guide,
+    float sigma_s,
+    float sigma_r,
+    float alpha_b,
+    int n_iters,
+    float* out
+) {
+    if (h <= 0 || w <= 0 || c_img <= 0 || c_guide <= 0) return;
+    const size_t n_pix = static_cast<size_t>(h) * static_cast<size_t>(w);
+    std::memcpy(out, img, n_pix * static_cast<size_t>(c_img) * sizeof(float));
+    if (h < 2 && w < 2) return;
+
+    const float inv_sr = 1.0f / std::max(sigma_r, 1e-6f);
+    std::vector<float> dH;
+    std::vector<float> dV;
+    if (w > 1) {
+        dH.resize(static_cast<size_t>(h) * static_cast<size_t>(w - 1));
+        for (int y = 0; y < h; ++y) {
+            const size_t row_w = static_cast<size_t>(y) * static_cast<size_t>(w);
+            const size_t row_h = static_cast<size_t>(y) * static_cast<size_t>(w - 1);
+            for (int x = 0; x < w - 1; ++x) {
+                const float* g0 = guide + (row_w + x) * static_cast<size_t>(c_guide);
+                const float* g1 = g0 + c_guide;
+                float s2 = 0.0f;
+                for (int k = 0; k < c_guide; ++k) {
+                    float d = g1[k] - g0[k];
+                    s2 += d * d;
+                }
+                float b = std::max(wall[row_w + x + 1], wall[row_w + x]) * alpha_b;
+                dH[row_h + x] = 1.0f + std::sqrt(s2) * inv_sr + b;
+            }
+        }
+    }
+    if (h > 1) {
+        dV.resize(static_cast<size_t>(h - 1) * static_cast<size_t>(w));
+        for (int y = 0; y < h - 1; ++y) {
+            const size_t r0 = static_cast<size_t>(y) * static_cast<size_t>(w);
+            const size_t r1 = static_cast<size_t>(y + 1) * static_cast<size_t>(w);
+            for (int x = 0; x < w; ++x) {
+                const float* g0 = guide + (r0 + x) * static_cast<size_t>(c_guide);
+                const float* g1 = guide + (r1 + x) * static_cast<size_t>(c_guide);
+                float s2 = 0.0f;
+                for (int k = 0; k < c_guide; ++k) {
+                    float d = g1[k] - g0[k];
+                    s2 += d * d;
+                }
+                float b = std::max(wall[r1 + x], wall[r0 + x]) * alpha_b;
+                dV[r0 + x] = 1.0f + std::sqrt(s2) * inv_sr + b;
+            }
+        }
+    }
+
+    const int nit = std::max(1, n_iters);
+    const double denom_it = std::sqrt(std::pow(4.0, nit) - 1.0);
+    const double sqrt3 = std::sqrt(3.0);
+    const double sqrt2 = std::sqrt(2.0);
+    std::vector<float> a_row(static_cast<size_t>(std::max(w, h)));
+
+    for (int it = 0; it < nit; ++it) {
+        const double sig_h = static_cast<double>(sigma_s) * sqrt3 * std::pow(2.0, nit - 1 - it) / denom_it;
+        const float log_a0 = static_cast<float>(-sqrt2 / std::max(sig_h, 1e-4));
+
+        if (w > 1) {
+            for (int y = 0; y < h; ++y) {
+                float* row = out + static_cast<size_t>(y) * static_cast<size_t>(w) * static_cast<size_t>(c_img);
+                const float* dh_r = dH.data() + static_cast<size_t>(y) * static_cast<size_t>(w - 1);
+                for (int x = 0; x < w - 1; ++x) {
+                    a_row[x] = std::exp(log_a0 * dh_r[x]);
+                }
+                for (int x = 1; x < w; ++x) {
+                    const float a = a_row[x - 1];
+                    float* cur_p = row + static_cast<size_t>(x) * static_cast<size_t>(c_img);
+                    const float* prv_p = cur_p - c_img;
+                    for (int k = 0; k < c_img; ++k) {
+                        cur_p[k] += a * (prv_p[k] - cur_p[k]);
+                    }
+                }
+                for (int x = w - 2; x >= 0; --x) {
+                    const float a = a_row[x];
+                    float* cur_p = row + static_cast<size_t>(x) * static_cast<size_t>(c_img);
+                    const float* nxt_p = cur_p + c_img;
+                    for (int k = 0; k < c_img; ++k) {
+                        cur_p[k] += a * (nxt_p[k] - cur_p[k]);
+                    }
+                }
+            }
+        }
+        if (h > 1) {
+            const size_t row_stride = static_cast<size_t>(w) * static_cast<size_t>(c_img);
+            for (int y = 1; y < h; ++y) {
+                const float* dv_r = dV.data() + static_cast<size_t>(y - 1) * static_cast<size_t>(w);
+                float* cur_r = out + static_cast<size_t>(y) * row_stride;
+                const float* prv_r = cur_r - row_stride;
+                for (int x = 0; x < w; ++x) {
+                    const float a = std::exp(log_a0 * dv_r[x]);
+                    float* cp = cur_r + static_cast<size_t>(x) * static_cast<size_t>(c_img);
+                    const float* pp = prv_r + static_cast<size_t>(x) * static_cast<size_t>(c_img);
+                    for (int k = 0; k < c_img; ++k) {
+                        cp[k] += a * (pp[k] - cp[k]);
+                    }
+                }
+            }
+            for (int y = h - 2; y >= 0; --y) {
+                const float* dv_r = dV.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+                float* cur_r = out + static_cast<size_t>(y) * row_stride;
+                const float* nxt_r = cur_r + row_stride;
+                for (int x = 0; x < w; ++x) {
+                    const float a = std::exp(log_a0 * dv_r[x]);
+                    float* cp = cur_r + static_cast<size_t>(x) * static_cast<size_t>(c_img);
+                    const float* np = nxt_r + static_cast<size_t>(x) * static_cast<size_t>(c_img);
+                    for (int k = 0; k < c_img; ++k) {
+                        cp[k] += a * (np[k] - cp[k]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 9. V5-Gated 2D Nearest-Clean-Side Shock (100% Spine-Locked, 3rd-Color Safe)
+// ============================================================================
+LUMINA_EXPORT void v5_2d_clean_shock_c(
+    const float* comp,
+    const float* bnd_2x,
+    const float* lc_2x,
+    const uint8_t* skel,
+    int h,
+    int w,
+    float pat,
+    int n_iters,
+    float* out
+) {
+    if (h <= 0 || w <= 0) return;
+    const size_t n_pix = static_cast<size_t>(h) * static_cast<size_t>(w);
+    std::vector<float> cur(comp, comp + n_pix * 3);
+    std::vector<float> nxt(n_pix * 3);
+    std::vector<uint8_t> is_spine(n_pix, 0);
+    std::vector<uint8_t> clean_m(n_pix, 0);
+    std::vector<uint8_t> clean_nxt(n_pix, 0);
+    std::vector<float> wall_gate(n_pix, 0.0f);
+
+    for (size_t i = 0; i < n_pix; ++i) {
+        const uint8_t sp = (skel[i] != 0 || lc_2x[i] >= 0.44f) ? 1 : 0;
+        is_spine[i] = sp;
+        clean_m[i] = (bnd_2x[i] < 0.16f || sp != 0) ? 1 : 0;
+        wall_gate[i] = clamp_f((bnd_2x[i] - 0.17f) / 0.16f, 0.0f, 1.0f);
+    }
+
+    static constexpr int kOff[16][2] = {
+        {-1, 0}, {1, 0}, {0, -1}, {0, 1},
+        {-1, -1}, {-1, 1}, {1, -1}, {1, 1},
+        {-2, 0}, {2, 0}, {0, -2}, {0, 2},
+        {-2, -2}, {-2, 2}, {2, -2}, {2, 2},
+    };
+    static constexpr float kOffR2[16] = {
+        1.0f, 1.0f, 1.0f, 1.0f,
+        2.0f, 2.0f, 2.0f, 2.0f,
+        4.0f, 4.0f, 4.0f, 4.0f,
+        8.0f, 8.0f, 8.0f, 8.0f,
+    };
+    const float base_pull = clamp_f(0.58f + 0.37f * pat, 0.50f, 0.95f);
+    const int nit = std::max(1, n_iters);
+
+    for (int it = 0; it < nit; ++it) {
+        std::memcpy(nxt.data(), cur.data(), n_pix * 3 * sizeof(float));
+        std::memcpy(clean_nxt.data(), clean_m.data(), n_pix);
+
+        for (int y = 0; y < h; ++y) {
+            const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w);
+            for (int x = 0; x < w; ++x) {
+                const size_t idx = row + static_cast<size_t>(x);
+                const float wg = wall_gate[idx];
+                if (wg <= 0.05f || is_spine[idx] != 0) continue;
+
+                const float b_cur = bnd_2x[idx];
+                const float c0 = cur[idx * 3 + 0];
+                const float c1 = cur[idx * 3 + 1];
+                const float c2 = cur[idx * 3 + 2];
+
+                float best_d2 = 1e9f;
+                float bc0 = c0, bc1 = c1, bc2 = c2;
+                float far_d2 = -1.0f;
+                float fc0 = c0, fc1 = c1, fc2 = c2;
+                bool has_clean = false;
+
+                for (int oi = 0; oi < 16; ++oi) {
+                    const int ny = clamp_i(y + kOff[oi][0], 0, h - 1);
+                    const int nx = clamp_i(x + kOff[oi][1], 0, w - 1);
+                    const size_t nidx = static_cast<size_t>(ny) * static_cast<size_t>(w) + static_cast<size_t>(nx);
+                    if (clean_m[nidx] == 0 && !(bnd_2x[nidx] < b_cur - 0.16f)) continue;
+
+                    const float n0 = cur[nidx * 3 + 0];
+                    const float n1 = cur[nidx * 3 + 1];
+                    const float n2 = cur[nidx * 3 + 2];
+                    const float d0 = n0 - c0, d1 = n1 - c1, d2 = n2 - c2;
+                    const float dist2 = d0 * d0 + d1 * d1 + d2 * d2;
+                    const float sc = dist2 + 0.0005f * kOffR2[oi];
+                    has_clean = true;
+                    if (sc < best_d2) {
+                        best_d2 = sc;
+                        bc0 = n0; bc1 = n1; bc2 = n2;
+                    }
+                    if (dist2 > far_d2) {
+                        far_d2 = dist2;
+                        fc0 = n0; fc1 = n1; fc2 = n2;
+                    }
+                }
+                if (!has_clean) continue;
+
+                const float v0 = fc0 - bc0, v1 = fc1 - bc1, v2c = fc2 - bc2;
+                const float v2 = v0 * v0 + v1 * v1 + v2c * v2c;
+                if (v2 < 0.015f) continue;
+
+                const float inv_v2 = 1.0f / std::max(v2, 1e-6f);
+                const float alpha = ((c0 - bc0) * v0 + (c1 - bc1) * v1 + (c2 - bc2) * v2c) * inv_v2;
+                if (alpha <= 0.02f || alpha >= 0.70f) continue;
+
+                const float ac = clamp_f(alpha, 0.0f, 1.0f);
+                const float p0 = bc0 + ac * v0 - c0;
+                const float p1 = bc1 + ac * v1 - c1;
+                const float p2 = bc2 + ac * v2c - c2;
+                const float perp2 = p0 * p0 + p1 * p1 + p2 * p2;
+                if (perp2 > 0.026f * v2 || perp2 > 0.0065f) continue;
+
+                const float eff_pull = base_pull * wg;
+                nxt[idx * 3 + 0] = c0 + eff_pull * (bc0 - c0);
+                nxt[idx * 3 + 1] = c1 + eff_pull * (bc1 - c1);
+                nxt[idx * 3 + 2] = c2 + eff_pull * (bc2 - c2);
+                if (best_d2 < 0.06f) clean_nxt[idx] = 1;
+            }
+        }
+        cur.swap(nxt);
+        clean_m.swap(clean_nxt);
+    }
+    std::memcpy(out, cur.data(), n_pix * 3 * sizeof(float));
+}
+
+
