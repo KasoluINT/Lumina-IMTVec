@@ -375,7 +375,27 @@ def test_rgba_transparency_preservation() -> None:
             assert int(ren[5, 5, 3]) == 0, f"Exterior corner must stay transparent in {gmode}"
             assert int(ren[110, 110, 3]) == 0, f"Interior donut hole must stay transparent in {gmode}"
             assert int(ren[110, 160, 3]) == 255, f"Opaque ring body must stay opaque in {gmode}"
-        print("[TESTS PASS] RGBA transparency (exterior + interior hole) preserved in solid & svg_gradient")
+
+        # RGB + tRNS (single-color transparent PNG) & L + tRNS (grayscale transparent PNG)
+        p_rgb_trns = Path(td) / "rgb_trns.png"
+        rgb_t = np.full((160, 160, 3), 255, dtype=np.uint8)
+        rgb_t[32:128, 32:128] = (42, 138, 236)
+        rgb_t[60:100, 60:100] = (255, 255, 255)
+        Image.fromarray(rgb_t, mode="RGB").save(p_rgb_trns, transparency=(255, 255, 255))
+        res_rt = vectorize_image_subpixel(p_rgb_trns, color_tier="high", preprocess_mode="off", gap_filler_width=1.0)
+        assert res_rt.has_transparency is True, "RGB+tRNS PNG must preserve transparency"
+        ren_rt = render_svg_rgba(res_rt.svg_text, 160, 160)
+        assert int(ren_rt[5, 5, 3]) == 0 and int(ren_rt[80, 80, 3]) == 0 and int(ren_rt[45, 80, 3]) == 255
+
+        p_l_trns = Path(td) / "l_trns.png"
+        l_t = np.full((160, 160), 255, dtype=np.uint8)
+        l_t[32:128, 32:128] = 64
+        Image.fromarray(l_t, mode="L").save(p_l_trns, transparency=255)
+        res_lt = vectorize_image_subpixel(p_l_trns, color_tier="high", preprocess_mode="off", gap_filler_width=1.0)
+        assert res_lt.has_transparency is True, "L+tRNS PNG must preserve transparency"
+        ren_lt = render_svg_rgba(res_lt.svg_text, 160, 160)
+        assert int(ren_lt[5, 5, 3]) == 0 and int(ren_lt[80, 80, 3]) == 255
+        print("[TESTS PASS] RGBA + RGB/L tRNS transparency (exterior + interior hole) preserved in solid & svg_gradient")
 
 
 def test_ultra_strict_target_colors_cap() -> None:
@@ -822,6 +842,98 @@ def test_stroke_integrity_smudges_colinear_and_min_width() -> None:
     print("[TESTS PASS] stroke_integrity (crosstalk + bead-chain + co-linear + >=2-subpx + tier-lock + min_region_area)")
 
 
+def test_dual_track_updater_contract() -> None:
+    """Verify incremental vs full release classification, SHA-256 integrity, Zip-Slip guard & locked-DLL staging."""
+    import hashlib
+    import io
+    import zipfile
+    from core.updater import apply_patch_zip_bytes, classify_update
+
+    valid_sha = "a" * 64
+    inc_manifest = {
+        "version": "3.2.1",
+        "build": "20261215.1",
+        "update_type": "incremental",
+        "min_incremental_version": "3.2.0",
+        "patch_asset": "Lumina-IMTVec-v3.2.1-update-patch.zip",
+        "patch_sha256": valid_sha,
+        "patch_size_bytes": 570000,
+        "summary": "bugfix",
+    }
+    # 1. Compatible minor/patch update -> incremental auto-install
+    c_inc = classify_update("3.2.0", "20261214.1", "3.2.1", inc_manifest)
+    assert c_inc["has_update"] is True and c_inc["update_kind"] == "incremental" and c_inc["can_auto_install"] is True
+
+    # 2. Same version with newer build -> incremental auto-install
+    same_ver_manifest = {**inc_manifest, "version": "3.2.0", "build": "20261214.2"}
+    c_hot = classify_update("3.2.0", "20261214.1", "3.2.0", same_ver_manifest)
+    assert c_hot["has_update"] is True and c_hot["update_kind"] == "incremental" and c_hot["can_auto_install"] is True
+    c_same = classify_update("3.2.0", "20261214.2", "3.2.0", same_ver_manifest)
+    assert c_same["has_update"] is False and c_same["update_kind"] == "none"
+
+    # 3. Current version older than min_incremental_version OR major bump OR update_type="full" -> full manual upgrade
+    c_old = classify_update("3.1.2", "20261213.0", "3.2.1", inc_manifest)
+    assert c_old["has_update"] is True and c_old["update_kind"] == "full" and c_old["can_auto_install"] is False
+    c_maj = classify_update("3.2.0", "20261214.1", "4.0.0", {**inc_manifest, "version": "4.0.0"})
+    assert c_maj["has_update"] is True and c_maj["update_kind"] == "full" and c_maj["can_auto_install"] is False
+    c_full = classify_update("3.2.0", "20261214.1", "3.3.0", {**inc_manifest, "version": "3.3.0", "update_type": "full"})
+    assert c_full["has_update"] is True and c_full["update_kind"] == "full" and c_full["can_auto_install"] is False
+
+    # 4. Safe zip application, SHA-256 mismatch rejection, Zip-Slip & protected-dir rejection, locked DLL `.pending`
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / ".venv").mkdir()
+        (root / ".venv" / "keep.txt").write_text("venv-ok", encoding="utf-8")
+        (root / "weights").mkdir()
+        (root / "weights" / "line_boundary_v5.onnx").write_bytes(b"onnx-ok")
+        (root / "data").mkdir()
+        (root / "data" / "jobs.json").write_text("{}", encoding="utf-8")
+        (root / "core").mkdir()
+        (root / "core" / "vectorizer.py").write_text("# old", encoding="utf-8")
+        (root / "core" / "_subpixel_accel_cpp.dll").write_bytes(b"old-dll")
+        (root / "index.html").write_text("same-html", encoding="utf-8")
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("core/vectorizer.py", b"# new-vectorizer")
+            zf.writestr("core/_subpixel_accel_cpp.dll", b"new-dll-bytes")
+            zf.writestr("index.html", b"same-html")
+            zf.writestr("apply_patch.bat", b"@echo off")
+        zbytes = buf.getvalue()
+        zsha = hashlib.sha256(zbytes).hexdigest()
+
+        # Wrong SHA-256 must raise ValueError without touching files
+        try:
+            apply_patch_zip_bytes(zbytes, root, expected_sha256="0" * 64)
+            raise AssertionError("SHA-256 mismatch must fail")
+        except ValueError:
+            pass
+        assert (root / "core" / "vectorizer.py").read_text(encoding="utf-8") == "# old"
+
+        # Zip-Slip & protected directory entries must be rejected
+        for bad_name in ("../escape.py", "weights/evil.onnx", ".venv/evil.py", "data/jobs.json"):
+            bad_buf = io.BytesIO()
+            with zipfile.ZipFile(bad_buf, "w") as zf:
+                zf.writestr(bad_name, b"evil")
+            try:
+                apply_patch_zip_bytes(bad_buf.getvalue(), root)
+                raise AssertionError(f"Unsafe entry {bad_name} must be rejected")
+            except ValueError:
+                pass
+
+        # Valid patch with simulated locked DLL: updates vectorizer, skips identical index.html, stages DLL.pending
+        res = apply_patch_zip_bytes(
+            zbytes, root, expected_sha256=zsha, simulate_locked_rels={"core/_subpixel_accel_cpp.dll"}
+        )
+        assert res["updated"] == 1 and res["skipped"] == 1 and res["pending"] == ["core/_subpixel_accel_cpp.dll"]
+        assert (root / "core" / "vectorizer.py").read_bytes() == b"# new-vectorizer"
+        assert (root / "core" / "_subpixel_accel_cpp.dll.pending").read_bytes() == b"new-dll-bytes"
+        assert (root / ".venv" / "keep.txt").read_text(encoding="utf-8") == "venv-ok"
+        assert (root / "weights" / "line_boundary_v5.onnx").read_bytes() == b"onnx-ok"
+        assert (root / "data" / "jobs.json").read_text(encoding="utf-8") == "{}"
+    print("[TESTS PASS] dual-track updater (incremental vs full classification + SHA-256 + Zip-Slip + locked-DLL pending)")
+
+
 if __name__ == "__main__":
     test_supported_rim_chain()
     test_rim_transition_follows_connected_evidence()
@@ -838,4 +950,5 @@ if __name__ == "__main__":
     test_four_tiers_and_dual_gradient_modes()
     test_lumina_studio_native_contract()
     test_rgba_transparency_preservation()
+    test_dual_track_updater_contract()
     print("ALL SUBPIXEL-VEC CONTRACT TESTS PASSED!")

@@ -1,4 +1,4 @@
-"""Lumina-IMTVec · Subpixel-Vec Studio v3.1.2 WebUI Server (`python -B webui.py --port 8092`).
+"""Lumina-IMTVec · Subpixel-Vec Studio v3.2.0 WebUI Server (`python -B webui.py --port 8092`).
 
 Zero-framework multithreaded HTTP server built on Python standard library `ThreadingHTTPServer`:
   - V5 Two-Stage Line-Boundary CNN + Lightweight ONNX Adaptive Meta-Parameter Predictor (`1.37 KB`)
@@ -30,6 +30,12 @@ from PIL import Image
 
 from core.subpixel_accel_cpp import is_cpp_available
 from core.svg_render import render_svg_rgba
+from core.updater import (
+    RELEASE_BUILD,
+    check_remote_update,
+    get_install_status,
+    start_incremental_update,
+)
 from core.vectorizer import COLOR_TIERS, vectorize_image_subpixel
 
 HERE = Path(__file__).resolve().parent
@@ -45,14 +51,10 @@ OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 PARENT_PROJECT = "Lumina-IMTVec"
 SUBPROJECT_NAME = "Lumina-Subpixel-Vec"
-RELEASE_VERSION = "3.1.2"
+RELEASE_VERSION = "3.2.0"
 GITHUB_REPO = "KasoluINT/Lumina-IMTVec"
 _VALID_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
-_UPDATE_CACHE_TTL_OK = 600.0
-_UPDATE_CACHE_TTL_FAIL = 15.0
-_update_cache_lock = threading.Lock()
-_update_cache: dict[str, object] = {"ts": 0.0, "ok": False, "data": None}
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 THUMB_PX = 240
 VOLATILE_KEYS = ("progress", "stage")
@@ -60,106 +62,27 @@ VOLATILE_KEYS = ("progress", "stage")
 jobs: OrderedDict[str, dict] = OrderedDict()
 jobs_lock = threading.Lock()
 worker_sem = threading.Semaphore(1)
+_server_ref: dict[str, object] = {"server": None, "host": "127.0.0.1", "port": 8092}
 
 
-def _parse_semver(v: str) -> tuple[int, int, int, int]:
-    nums = [int(x) for x in re.findall(r"\d+", str(v or ""))[:4]]
-    while len(nums) < 4:
-        nums.append(0)
-    return (nums[0], nums[1], nums[2], nums[3])
-
-
-def _fetch_latest_github_release() -> tuple[str, str, str, str]:
-    """Try 3 independent GitHub endpoints (redirect -> REST API -> Atom feed) to bypass 60/hr API rate limits."""
-    import urllib.request
-
-    ua = f"Lumina-IMTVec/{RELEASE_VERSION}"
-    default_url = f"https://github.com/{GITHUB_REPO}/releases/latest"
-
-    # 1. Direct /releases/latest HTTP redirect (zero API rate limit, lightweight & reliable)
-    try:
-        req = urllib.request.Request(default_url, headers={"User-Agent": ua}, method="HEAD")
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
-            final_url = str(resp.geturl() or "")
-        m = re.search(r"/releases/tag/([^/?#]+)", final_url)
-        if m:
-            tag = m.group(1).strip()
-            latest_v = tag.lstrip("vV")
-            if latest_v:
-                return latest_v, final_url, tag, "redirect"
-    except Exception:
-        pass
-
-    # 2. GitHub REST API (gives full release title when within rate limit)
-    try:
-        req = urllib.request.Request(
-            f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
-            headers={"Accept": "application/vnd.github+json", "User-Agent": ua},
-        )
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
-            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-        tag = str(payload.get("tag_name") or "").strip()
-        latest_v = tag.lstrip("vV")
-        if latest_v:
-            return latest_v, str(payload.get("html_url") or default_url), str(payload.get("name") or tag), "api"
-    except Exception:
-        pass
-
-    # 3. GitHub Releases Atom feed (zero API rate limit XML fallback)
-    try:
-        req = urllib.request.Request(
-            f"https://github.com/{GITHUB_REPO}/releases.atom",
-            headers={"User-Agent": ua},
-        )
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
-            xml_txt = resp.read().decode("utf-8", errors="replace")
-        m = re.search(r'href="(https://github\.com/[^"]+/releases/tag/([^"]+))"', xml_txt)
-        if m:
-            url_tag, tag = m.group(1).strip(), m.group(2).strip()
-            latest_v = tag.lstrip("vV")
-            if latest_v:
-                return latest_v, url_tag, tag, "atom"
-    except Exception:
-        pass
-
-    return "", default_url, "", "none"
+def _has_active_jobs() -> bool:
+    with jobs_lock:
+        return any(str(rec.get("status") or "") in ("running", "queued") for rec in jobs.values())
 
 
 def _check_remote_update(*, force: bool = False) -> dict[str, object]:
-    now = time.time()
-    if not force:
-        with _update_cache_lock:
-            cached = _update_cache["data"]
-            ttl = _UPDATE_CACHE_TTL_OK if _update_cache["ok"] else _UPDATE_CACHE_TTL_FAIL
-            if cached is not None and (now - float(_update_cache["ts"])) < ttl:
-                return dict(cached)  # type: ignore[arg-type]
+    return check_remote_update(RELEASE_VERSION, GITHUB_REPO, current_build=RELEASE_BUILD, force=force)
 
-    result: dict[str, object] = {
-        "ok": False,
-        "current_version": RELEASE_VERSION,
-        "latest_version": RELEASE_VERSION,
-        "has_update": False,
-        "release_url": f"https://github.com/{GITHUB_REPO}/releases/latest",
-        "release_name": "",
-        "source": "none",
-    }
-    latest_v, rel_url, rel_name, src = _fetch_latest_github_release()
-    if latest_v:
-        result = {
-            "ok": True,
-            "current_version": RELEASE_VERSION,
-            "latest_version": latest_v,
-            "has_update": _parse_semver(latest_v) > _parse_semver(RELEASE_VERSION),
-            "release_url": rel_url,
-            "release_name": rel_name,
-            "source": src,
-        }
 
-    with _update_cache_lock:
-        _update_cache["ts"] = now
-        _update_cache["ok"] = bool(result["ok"])
-        _update_cache["data"] = dict(result)
-    return result
+def _request_server_restart() -> None:
+    srv = _server_ref.get("server")
+    if srv is not None:
+        try:
+            srv.shutdown()  # type: ignore[attr-defined]
+            return
+        except Exception:
+            pass
+    os._exit(0)
 
 
 def _detect_onnx_providers() -> list[str]:
@@ -242,10 +165,15 @@ def _update_job(jid: str, **kw) -> None:
             _save_jobs_locked()
 
 
+def _image_has_alpha(im: Image.Image) -> bool:
+    bands = im.getbands()
+    return ("A" in bands) or ("a" in bands) or (im.info.get("transparency") is not None)
+
+
 def _make_thumb(src_path: Path, dst_path: Path) -> None:
     try:
         with Image.open(src_path) as im:
-            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+            if _image_has_alpha(im):
                 rgba = im.convert("RGBA")
                 bg = Image.new("RGBA", rgba.size, (245, 247, 250, 255))
                 rgb = Image.alpha_composite(bg, rgba).convert("RGB")
@@ -362,7 +290,7 @@ def _run_vectorize_job(jid: str, src_path: Path, params: dict) -> None:
             _make_thumb(png_out, OUT_DIR / f"{jid}.thumb.jpg")
 
             with Image.open(src_path) as im_orig:
-                if im_orig.mode in ("RGBA", "LA") or (im_orig.mode == "P" and "transparency" in im_orig.info):
+                if _image_has_alpha(im_orig):
                     bg = Image.new("RGBA", im_orig.size, (255, 255, 255, 255))
                     orig_rgb = np.asarray(Image.alpha_composite(bg, im_orig.convert("RGBA")).convert("RGB"), dtype=np.float32)
                 else:
@@ -461,6 +389,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                     "parent_project": PARENT_PROJECT,
                     "subproject_name": SUBPROJECT_NAME,
                     "release_version": RELEASE_VERSION,
+                    "release_build": RELEASE_BUILD,
                     "github_repo": GITHUB_REPO,
                     "cpp_available": is_cpp_available(),
                     "onnx_providers": _detect_onnx_providers(),
@@ -472,6 +401,10 @@ class StudioHandler(BaseHTTPRequestHandler):
         if path == "/api/check_update":
             force = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
             self._send_json(200, _check_remote_update(force=force))
+            return
+
+        if path == "/api/update_status":
+            self._send_json(200, get_install_status())
             return
 
         if path == "/api/jobs":
@@ -614,6 +547,22 @@ class StudioHandler(BaseHTTPRequestHandler):
                 _ = self.rfile.read(clen)
             self._handle_delete_job(parsed)
             return
+        if parsed.path == "/api/apply_incremental_update":
+            clen = int(self.headers.get("Content-Length") or "0")
+            if 0 < clen <= 4096:
+                _ = self.rfile.read(clen)
+            ok, payload = start_incremental_update(
+                HERE,
+                current_version=RELEASE_VERSION,
+                github_repo=GITHUB_REPO,
+                host=str(_server_ref.get("host") or "127.0.0.1"),
+                port=int(_server_ref.get("port") or 8092),
+                has_running_jobs=_has_active_jobs,
+                on_restart_ready=_request_server_restart,
+                current_build=RELEASE_BUILD,
+            )
+            self._send_json(200 if ok else 409, payload)
+            return
         if parsed.path != "/api/vectorize":
             self._send_json(404, {"error": "unknown endpoint"})
             return
@@ -728,8 +677,11 @@ def main(argv: list[str] | None = None) -> int:
 
     _load_jobs()
     srv = ThreadingHTTPServer((args.host, args.port), StudioHandler)
+    _server_ref["server"] = srv
+    _server_ref["host"] = args.host
+    _server_ref["port"] = args.port
     print(
-        f"[Lumina-IMTVec · Subpixel-Vec v{RELEASE_VERSION}] "
+        f"[Lumina-IMTVec · Subpixel-Vec v{RELEASE_VERSION} ({RELEASE_BUILD})] "
         f"Listening on http://{args.host}:{args.port} | C++17={cpp_ok}",
         flush=True,
     )

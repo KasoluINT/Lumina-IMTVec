@@ -270,7 +270,9 @@ def vectorize_image_subpixel(
     img_p = Path(image_path)
     alpha_1x: np.ndarray | None = None
     with Image.open(img_p) as im:
-        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        bands = im.getbands()
+        has_alpha_src = ("A" in bands) or ("a" in bands) or (im.info.get("transparency") is not None)
+        if has_alpha_src:
             rgba = im.convert("RGBA")
             rgba_arr = np.asarray(rgba, dtype=np.uint8)
             a_ch = rgba_arr[:, :, 3]

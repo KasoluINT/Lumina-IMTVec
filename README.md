@@ -1,8 +1,8 @@
-# Lumina-IMTVec · Subpixel-Vec (v3.1.2)
+# Lumina-IMTVec · Subpixel-Vec (v3.2.0)
 
-**Lumina-IMTVec v3.1.2**（下级工程：`Lumina-Subpixel-Vec`）是面向动漫插画、平涂立绘与 **Lumina Layer Studio（3D 多色浮雕/透光片）** 深度适配的**亚像素共享边界平面矢量化引擎**。
+**Lumina-IMTVec v3.2.0**（下级工程：`Lumina-Subpixel-Vec`）是面向动漫插画、平涂立绘与 **Lumina Layer Studio（3D 多色浮雕/透光片）** 深度适配的**亚像素共享边界平面矢量化引擎**。
 
-v3.1.2 在 v3.1.1 的统一通用线条管线基础上，彻底修复**有损压缩/中小图场景下黑线与暗棕线在 T 型交点被亮红边吞并变红**、**低反差几何直角与直边过度圆弧化**，以及 **CUDA 默认 10-bit TF32 与 CPU/DirectML 23-bit FP32 推理漂移**三大问题（CUDA/DirectML/CPU 三端一致性 `51–60 dB`），基于 **V5 双阶段线条骨架神经网络 (`line_boundary_v5.onnx` + `line_refiner_v5_stage2.onnx`) + 轻量级自适应元参数 ONNX 预测器 (`meta_param_predictor.onnx`, `1.37 KB`) + Real-CUGAN 包浆修复预处理**，支持可配置**最小区块合并 (`min_region_area`)**、**全档位严格色数上限**与 **Apple HIG macOS 创意工作室 WebUI**，默认输出**纯平涂渐变分阶、顶层零 `<g>` 扁平共享边界 SVG**。
+v3.2.0 基于 **V5 双阶段线条骨架神经网络 (`line_boundary_v5.onnx` + `line_refiner_v5_stage2.onnx`) + 轻量级自适应元参数 ONNX 预测器 (`meta_param_predictor.onnx`, `1.37 KB`) + Real-CUGAN 包浆修复预处理**，引入**双轨更新体系（增量热更新 WebUI 内一键下载并自动安装重启 / 全量大版本手动覆盖安装）**，修复了全格式透明通道（含 `RGB+tRNS` / `L+tRNS` / `PA` / `GIF`）与棋盘格显示，并全面采用 **Apple HIG macOS 创意工作室 WebUI**，默认输出**纯平涂渐变分阶、顶层零 `<g>` 扁平共享边界 SVG**，兼顾浏览器无缝显示与 Lumina Studio 原生极速转换。
 
 ---
 
@@ -25,8 +25,9 @@ v3.1.2 在 v3.1.1 的统一通用线条管线基础上，彻底修复**有损压
 - **双轨架构：便携 x86-64 C++17 底层加速 + 100% 保留纯 Python 参考实现**
   - 内置零外部依赖、零 AVX 兼容风险的便携 `x86_64` C++17 加速库（`core/_subpixel_accel_cpp.dll`，仅依赖 Windows 系统 UCRT），覆盖扩散、AA 去混、F1 原子面生长、RAG 邻接、S-CIELAB Mumford-Shah 合并、平面拓扑图平滑与批量 `L/A/Q/C` 拟合 7 个稳定底层内核；全尺寸 `896×1344` 动漫海报耗时从 `~75s` 降至 **`~25.7s`**（与纯 Python 渲染一致性 `46.25 dB`）；
   - 所有算法模块完整保留纯 Python 参考代码，后续迭代可随时通过环境变量 `LUMINA_DISABLE_CPP=1` 或 `LIMTVEC_DISABLE_CPP=1` 一键切换纯 Python 模式进行调试与对比验证。
-- **Apple HIG 现代 WebUI + CLI**
-  - 支持拖拽 / `Ctrl+V` 粘贴上传、GPU 零重绘拉帘对比与真 400%+ 矢量无闪烁缩放、共享拓扑线框视图、可配置「最小区块合并 (px²)」与 `自动 (0)/4/8/20` 快捷预设、可靠的历史记录管理与非阻塞 GitHub 更新提醒。
+- **Apple HIG 现代 WebUI + 双轨自动更新 + CLI**
+  - 支持拖拽 / `Ctrl+V` 粘贴上传、GPU 零重绘拉帘对比与真 400%+ 矢量无闪烁缩放、高对比透明棋盘格、共享拓扑线框视图、可配置「最小区块合并 (px²)」与 `自动 (0)/4/8/20` 快捷预设、可靠的历史记录管理；
+  - 内置**全量大版本 / 增量热更新双轨更新器（`core/updater.py`）**：增量更新可在 WebUI 内直接一键下载（免重下 28.8 MB ONNX 模型）、SHA-256 校验、自动原地覆盖并无缝重启；涉及新模型或新依赖的全量大版本则自动提示前往 GitHub 下载完整包手动升级。
 
 ---
 

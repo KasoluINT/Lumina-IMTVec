@@ -1,5 +1,19 @@
 # Changelog
 
+## [3.2.0] - 2026-12-14 — Dual-Track Incremental/Full Auto-Updater, Universal Transparency Detection & WebUI Polish
+- **Dual-Track Update System: In-WebUI One-Click Incremental Auto-Update vs Manual Full Major Upgrade (`core/updater.py`, `webui.py`, `index.html`)**:
+  - Splits releases cleanly into **Incremental Updates (`update_type: "incremental"`)** and **Full Major Releases (`update_type: "full"`)** driven by a lightweight static `patch_manifest.json` (~450 B, zero GitHub API rate limit) attached to GitHub Releases.
+  - **One-Click WebUI Incremental Auto-Update**: For compatible code/UI/DLL incremental updates (without re-downloading the ~28.8 MB ONNX weights), WebUI displays a green banner with an **「一键下载并安装」** button (`POST /api/apply_incremental_update` + live `GET /api/update_status` progress). Downloads from GitHub Release CDN, enforces strict SHA-256 verification and Zip-Slip / protected-directory guards (never touches `.venv/`, `weights/`, `data/`, `.git/`), skips identical files, stages Windows-locked DLLs as `*.pending`, and spawns a detached helper to finalize swaps and seamlessly restart `webui.py` + auto-reload the page.
+  - **Full Major Releases**: Major version bumps or updates requiring new ONNX models / Python dependencies automatically classify as `full` (`can_auto_install=False`) and prompt the user to manually download the full package.
+  - Supports both semver incremental bumps (`3.2.0 -> 3.2.1`) and same-version hotfix builds (`RELEASE_BUILD`), plus a standalone `Lumina-IMTVec-v3.2.0-update-patch.zip` (~565 KB with `apply_patch.bat`) so existing `v3.1.x` users can jump to `v3.2.0` without re-downloading models.
+- **Universal Transparency Format Detection & WebUI Checkerboard Polish (`core/vectorizer.py`, `webui.py`, `index.html`)**:
+  - Broadens alpha/transparency detection from `RGBA/LA/P+tRNS` to `"A" in bands or "a" in bands or transparency is not None`, preserving true transparent backgrounds on `RGB+tRNS` (single-color key), `L+tRNS` (grayscale key), `PA`, `RGBa`, and `GIF` uploads.
+  - Raises Light & Dark mode checkerboard contrast (`#d2d2d9/#f7f7fa` and `#2b2b30/#17171a`), replaces the heavy opaque-card outer drop shadow with a crisp `1px` hairline artboard outline on transparent artworks (`.canvas-wrap.is-transparent`), and eliminates the `1280px` topbar overlap between view mode tabs and hardware status pills.
+- **Regression Suite (`tests/test_subpixel_v3.py`)**:
+  - Adds `test_dual_track_updater_contract()` (covering incremental vs full classification, same-version build hotfixes, SHA-256 mismatch rejection, Zip-Slip & protected-directory guards, and locked-DLL `.pending` staging) and `RGB+tRNS` / `L+tRNS` transparency preservation tests — 16/16 contract tests passing in both C++17 and pure-Python modes.
+
+---
+
 ## [3.1.2] - 2026-12-13 — Fix Black/Brown Line Red-Bleed Hijacking, Straight-Line & 90° Corner Fitting, and CUDA/CPU FP32 Parity
 - **Fix Black & Dark-Brown Lines Turning Bright Red (`core/perceptual_merge.py`, `core/inverse_color.py`)**:
   - Adds a symmetric T-junction foreign-flank barrier plus unified root-level color/chroma/OKLab-hue guards in `unify_same_stroke_colors_2x`, stopping vivid crimson rims wrapping a foreign shape from swallowing perpendicular structural lines (including transitive Union-Find merges).

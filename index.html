@@ -67,8 +67,8 @@
 
   /* Studio canvas backdrop tokens */
   --canvas-bg: #ebebf0;
-  --checker-a: #e5e5ea;
-  --checker-b: #f5f5f7;
+  --checker-a: #d2d2d9;
+  --checker-b: #f7f7fa;
   --artwork-shadow: 0 12px 36px rgba(0, 0, 0, 0.14), 0 1px 4px rgba(0, 0, 0, 0.08);
   --card-shadow: 0 2px 12px rgba(0, 0, 0, 0.06), 0 0.5px 1px rgba(0, 0, 0, 0.08);
   --hud-shadow: 0 6px 24px rgba(0, 0, 0, 0.11), 0 1px 3px rgba(0, 0, 0, 0.08);
@@ -146,8 +146,8 @@
     --glass-hud-border: rgba(255, 255, 255, 0.16);
     --hud-muted: #d4d4dc;
     --canvas-bg: #111113;
-    --checker-a: #1c1c1f;
-    --checker-b: #141416;
+    --checker-a: #2b2b30;
+    --checker-b: #17171a;
     --artwork-shadow: 0 14px 44px rgba(0, 0, 0, 0.55), 0 1px 4px rgba(0, 0, 0, 0.4);
     --card-shadow: 0 4px 20px rgba(0, 0, 0, 0.4), 0 0.5px 1px rgba(255, 255, 255, 0.08);
     --hud-shadow: 0 8px 28px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.35);
@@ -195,8 +195,8 @@
   --glass-hud-border: rgba(255, 255, 255, 0.16);
   --hud-muted: #d4d4dc;
   --canvas-bg: #111113;
-  --checker-a: #1c1c1f;
-  --checker-b: #141416;
+  --checker-a: #2b2b30;
+  --checker-b: #17171a;
   --artwork-shadow: 0 14px 44px rgba(0, 0, 0, 0.55), 0 1px 4px rgba(0, 0, 0, 0.4);
   --card-shadow: 0 4px 20px rgba(0, 0, 0, 0.4), 0 0.5px 1px rgba(255, 255, 255, 0.08);
   --hud-shadow: 0 8px 28px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.35);
@@ -272,7 +272,8 @@ button, input, a {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: var(--space-3);
+  flex-wrap: wrap;
+  gap: 10px;
   padding: 7px var(--space-4);
   background: var(--accent-fill);
   color: #ffffff;
@@ -281,6 +282,35 @@ button, input, a {
   flex-shrink: 0;
   z-index: 40;
 }
+.update-bar.is-incremental {
+  background: #137532;
+}
+.update-kind-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.22);
+  font-size: var(--text-caption-2);
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.update-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  padding: 4px 12px;
+  background: #ffffff;
+  color: #0f5f28;
+  font-size: var(--text-footnote);
+  font-weight: 700;
+  cursor: pointer;
+  transition: opacity var(--dur-fast) ease-out, transform var(--dur-fast) ease-out;
+}
+.update-action-btn:hover:not(:disabled) { opacity: 0.92; transform: translateY(-0.5px); }
+.update-action-btn:disabled { opacity: 0.65; cursor: wait; }
 .update-bar a {
   color: #ffffff;
   font-weight: 600;
@@ -311,7 +341,7 @@ button, input, a {
   position: relative;
   z-index: 30;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
   gap: var(--space-3);
   min-height: 52px;
@@ -1261,6 +1291,9 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
   -webkit-user-drag: none;
   user-select: none;
 }
+.canvas-wrap.is-transparent {
+  box-shadow: 0 0 0 1px var(--separator);
+}
 .stage-layers {
   position: absolute;
   inset: 0;
@@ -1651,7 +1684,12 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
 .hist-del:hover { background: var(--red); color: #ffffff; }
 .hist-del:disabled { opacity: 0.35; cursor: wait; }
 
-/* ---------- Compact / Narrow Viewport Adaptation (< 900px) ---------- */
+/* ---------- Compact / Narrow Viewport Adaptation (< 1320px / < 900px) ---------- */
+@media (max-width: 1320px) {
+  .toolbar { gap: var(--space-2); padding: var(--space-2) var(--space-3); }
+  .segmented button { padding: 0 9px; }
+  .tb-btn { padding: 0 9px; }
+}
 @media (max-width: 1220px) {
   .brand-badge { display: none; }
 }
@@ -1772,9 +1810,11 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
 </head>
 <body>
 <div class="app">
-  <!-- Non-blocking GitHub Update Banner -->
+  <!-- Non-blocking GitHub Update Banner (Incremental Auto-Install vs Full Major Upgrade) -->
   <div class="update-bar" id="updateBanner" role="region" aria-label="版本更新提示" hidden>
+    <span class="update-kind-tag" id="updateKindTag">新版本</span>
     <span id="updateText">发现新版本 Lumina-IMTVec</span>
+    <button type="button" class="update-action-btn" id="updateAutoBtn" hidden>一键下载并安装</button>
     <a id="updateLink" href="https://github.com/KasoluINT/Lumina-IMTVec/releases/latest" target="_blank" rel="noopener">前往下载更新</a>
     <button type="button" class="update-dismiss" id="updateDismiss" title="忽略此版本" aria-label="忽略此版本">
       <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>
@@ -1798,7 +1838,7 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
           <div class="doc-title-row">
             <span class="brand-badge">Lumina-IMTVec</span>
             <h1 class="doc-title" id="docTitle">Subpixel-Vec Studio</h1>
-            <button type="button" class="ver-pill" id="verPill" title="点击检查 GitHub 最新版本">v3.1.2</button>
+            <button type="button" class="ver-pill" id="verPill" title="点击检查 GitHub 最新版本">v3.2.0</button>
           </div>
           <div class="doc-sub" id="docSub">纯平涂亚像素矢量重构 · Lumina Studio 原生适配</div>
         </div>
@@ -1873,7 +1913,7 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
           </div>
           <div class="dropzone-wrap">
             <label class="dropzone" id="dropzone">
-              <input type="file" id="fileInput" accept="image/png,image/jpeg,image/webp,image/bmp">
+              <input type="file" id="fileInput" accept="image/png,image/jpeg,image/webp,image/bmp,image/gif">
               <div id="dzEmpty">
                 <div class="dz-icon" aria-hidden="true">
                   <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
@@ -2289,10 +2329,16 @@ document.addEventListener('click', (e) => {
 });
 
 // Server info + remote GitHub update check
+let currentReleaseBuild = '';
 fetch('/api/info', { cache: 'no-store' }).then(r => r.json()).then(info => {
-  const vStr = 'v' + (info.release_version || '3.1.2');
+  const vStr = 'v' + (info.release_version || '3.2.0');
+  currentReleaseBuild = String(info.release_build || '');
   $('verPill').dataset.baseVer = vStr;
   if (!$('verPill').textContent.includes('·')) $('verPill').textContent = vStr;
+  if (sessionStorage.getItem('lumina_just_updated') === '1') {
+    sessionStorage.removeItem('lumina_just_updated');
+    showToast(`已完成增量热更新（当前 ${vStr}，原有模型与历史记录已完整保留）`, 'info');
+  }
   const cpp = $('cppChip');
   if (info.cpp_available) {
     cpp.classList.add('ok');
@@ -2326,9 +2372,91 @@ fetch('/api/info', { cache: 'no-store' }).then(r => r.json()).then(info => {
 
 const IGNORED_VER_KEY = 'lumina_imtvec_ignored_ver';
 let updateRetryCount = 0;
+let updateApplyPoll = null;
+
+async function waitForRestartAndReload(prevBuild) {
+  const start = Date.now();
+  while (Date.now() - start < 35000) {
+    await new Promise(res => setTimeout(res, 650));
+    try {
+      const r = await fetch(`/api/info?_=${Date.now()}`, { cache: 'no-store' });
+      if (r.ok) {
+        const info = await r.json();
+        const newBuild = String(info.release_build || '');
+        if (!prevBuild || newBuild !== prevBuild || Date.now() - start > 2500) {
+          sessionStorage.setItem('lumina_just_updated', '1');
+          window.location.reload();
+          return;
+        }
+      }
+    } catch (_) {}
+  }
+  $('updateText').textContent = '增量包已安装完毕，请手动刷新页面或重新打开 start_webui.bat';
+  $('updateAutoBtn').disabled = false;
+  $('updateAutoBtn').textContent = '刷新页面';
+  $('updateAutoBtn').onclick = () => window.location.reload();
+}
+
+async function runIncrementalAutoUpdate() {
+  const btn = $('updateAutoBtn');
+  btn.disabled = true;
+  btn.textContent = '正在更新...';
+  $('updateText').textContent = '正在准备下载增量更新包（无需重新下载 ONNX 模型）...';
+  const prevBuild = currentReleaseBuild;
+  try {
+    const r = await fetch('/api/apply_incremental_update', { method: 'POST' });
+    const data = await r.json();
+    if (!r.ok) {
+      throw new Error(data.error || '无法启动增量更新');
+    }
+    if (updateApplyPoll) clearInterval(updateApplyPoll);
+    let sawRestarting = false;
+    updateApplyPoll = setInterval(async () => {
+      try {
+        const sr = await fetch(`/api/update_status?_=${Date.now()}`, { cache: 'no-store' });
+        if (!sr.ok) return;
+        const st = await sr.json();
+        if (st.message) $('updateText').textContent = st.message;
+        if (st.state === 'restarting') {
+          sawRestarting = true;
+          clearInterval(updateApplyPoll);
+          updateApplyPoll = null;
+          btn.textContent = '正在重启服务...';
+          waitForRestartAndReload(prevBuild);
+        } else if (st.state === 'done') {
+          clearInterval(updateApplyPoll);
+          updateApplyPoll = null;
+          btn.disabled = false;
+          btn.textContent = '已是最新';
+          showToast(st.message || '当前已是最新版本', 'info');
+        } else if (st.state === 'error') {
+          clearInterval(updateApplyPoll);
+          updateApplyPoll = null;
+          btn.disabled = false;
+          btn.textContent = '重试自动更新';
+          showToast(st.error || '增量更新失败，可点击右侧链接手动下载', 'error');
+        }
+      } catch (_) {
+        if (!sawRestarting) {
+          sawRestarting = true;
+          clearInterval(updateApplyPoll);
+          updateApplyPoll = null;
+          $('updateText').textContent = '更新已应用，正在等待服务自动重启...';
+          btn.textContent = '正在重启服务...';
+          waitForRestartAndReload(prevBuild);
+        }
+      }
+    }, 350);
+  } catch (err) {
+    btn.disabled = false;
+    btn.textContent = '一键下载并安装';
+    showToast(err.message || '启动增量更新失败', 'error');
+  }
+}
+
 async function checkRemoteUpdate(manual = false) {
   const pill = $('verPill');
-  const baseVer = pill.dataset.baseVer || pill.textContent.split(' ')[0] || 'v3.1.2';
+  const baseVer = pill.dataset.baseVer || pill.textContent.split(' ')[0] || 'v3.2.0';
   pill.dataset.baseVer = baseVer;
   if (manual) pill.textContent = `${baseVer} · 检查中...`;
   try {
@@ -2337,18 +2465,40 @@ async function checkRemoteUpdate(manual = false) {
     const u = await r.json();
     if (u && u.ok) {
       if (u.has_update && u.latest_version) {
-        const ignored = localStorage.getItem(IGNORED_VER_KEY) === u.latest_version;
+        const verKey = `${u.latest_version}|${u.latest_build || ''}`;
+        const ignored = localStorage.getItem(IGNORED_VER_KEY) === verKey;
+        const isInc = u.update_kind === 'incremental' && Boolean(u.can_auto_install);
+        const banner = $('updateBanner');
+        const autoBtn = $('updateAutoBtn');
+        banner.classList.toggle('is-incremental', isInc);
+        if (isInc) {
+          const sizeStr = u.patch_size_kb ? `约 ${Math.round(u.patch_size_kb)} KB` : '轻量补丁';
+          const sumStr = u.summary ? ` · ${u.summary}` : '';
+          $('updateKindTag').textContent = '增量热更新';
+          $('updateText').textContent = `发现增量更新 v${u.latest_version}（${sizeStr}，无需重下模型${sumStr}）`;
+          autoBtn.hidden = false;
+          autoBtn.disabled = false;
+          autoBtn.textContent = '一键下载并安装';
+          autoBtn.onclick = () => runIncrementalAutoUpdate();
+          $('updateLink').textContent = '更新说明';
+        } else {
+          $('updateKindTag').textContent = '全量大版本';
+          $('updateText').textContent = `发现全量大版本 v${u.latest_version}（含新模型或依赖，需手动下载完整包覆盖）`;
+          autoBtn.hidden = true;
+          $('updateLink').textContent = '前往下载完整包';
+        }
+        $('updateLink').href = u.release_url;
         if (manual || !ignored) {
-          $('updateText').textContent = `发现 Lumina-IMTVec 新版本 v${u.latest_version}（当前 v${u.current_version}）`;
-          $('updateLink').href = u.release_url;
-          $('updateBanner').hidden = false;
+          banner.hidden = false;
           $('updateDismiss').onclick = () => {
-            localStorage.setItem(IGNORED_VER_KEY, u.latest_version);
-            $('updateBanner').hidden = true;
+            localStorage.setItem(IGNORED_VER_KEY, verKey);
+            banner.hidden = true;
           };
         }
         pill.classList.add('has-update');
-        pill.textContent = `${baseVer} · 有新版 v${u.latest_version}`;
+        pill.textContent = isInc
+          ? `${baseVer} · 有增量更新`
+          : `${baseVer} · 有大版本 v${u.latest_version}`;
       } else {
         pill.classList.remove('has-update');
         pill.textContent = manual ? `${baseVer} · 已是最新` : baseVer;
@@ -2870,6 +3020,7 @@ function loadJobIntoStage(rec) {
     state.imgW = rec.width || 0;
     state.imgH = rec.height || 0;
     state.userTransformed = false;
+    $('canvasWrap').classList.toggle('is-transparent', Boolean(rec.has_transparency));
     // Compute fit zoom FIRST so applyViewMode selects fast native-res raster vs high-zoom vector immediately
     fitToViewport();
     applyViewMode();
@@ -3073,6 +3224,7 @@ function resetStageToEmpty() {
   state.activeJobId = null;
   state.activeJob = null;
   $('canvasWrap').hidden = true;
+  $('canvasWrap').classList.remove('is-transparent');
   $('emptyStage').hidden = false;
   $('rerunBtn').hidden = true;
   $('progBox').hidden = true;
