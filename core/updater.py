@@ -30,7 +30,7 @@ import urllib.request
 import zipfile
 from typing import Callable
 
-RELEASE_BUILD = "20261214.3"
+RELEASE_BUILD = "20261214.4"
 
 _UPDATE_CACHE_TTL_OK = 600.0
 _UPDATE_CACHE_TTL_FAIL = 15.0
@@ -51,8 +51,8 @@ _install_state: dict[str, object] = {
 }
 
 # Strictly forbidden top-level directories/files that an incremental patch may NEVER touch
-_PROTECTED_TOP = frozenset({".venv", "venv", "weights", "data", ".git", ".tools"})
-_SKIP_PATCH_META = frozenset({"apply_patch.bat", "README_UPDATE.txt", "patch_manifest.json"})
+_PROTECTED_TOP = frozenset({".venv", "venv", "runtime", "weights", "data", ".git", ".tools"})
+_SKIP_PATCH_META = frozenset({"apply_patch.bat", "apply_patch.sh", "apply_patch.command", "README_UPDATE.txt", "patch_manifest.json"})
 _ALLOWED_TOP_FILES = frozenset(
     {
         ".gitignore",
@@ -68,6 +68,8 @@ _ALLOWED_TOP_FILES = frozenset(
         "pyproject.toml",
         "requirements.txt",
         "start_webui.bat",
+        "start_webui.command",
+        "start_webui.sh",
         "webui.py",
     }
 )
@@ -382,6 +384,11 @@ def apply_patch_zip_bytes(
             if rel in sim_locked:
                 raise PermissionError("simulated lock")
             os.replace(tmp, dst)
+            if os.name != "nt" and rel.endswith((".sh", ".command")):
+                try:
+                    os.chmod(dst, 0o755)
+                except OSError:
+                    pass
             updated += 1
         except PermissionError:
             pend = dst.with_name(dst.name + ".pending")
@@ -511,6 +518,11 @@ def main() -> int:
             for _ in range(25):
                 try:
                     os.replace(tmp, dst)
+                    if os.name != 'nt' and rel.endswith(('.sh', '.command')):
+                        try:
+                            os.chmod(dst, 0o755)
+                        except OSError:
+                            pass
                     break
                 except PermissionError:
                     time.sleep(0.2)

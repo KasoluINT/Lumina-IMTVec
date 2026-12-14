@@ -1,8 +1,8 @@
-# Lumina-IMTVec · Subpixel-Vec (v3.2.2)
+# Lumina-IMTVec · Subpixel-Vec (v3.3.0)
 
-**Lumina-IMTVec v3.2.2**（下级工程：`Lumina-Subpixel-Vec`）是面向动漫插画、平涂立绘与 **Lumina Layer Studio（3D 多色浮雕/透光片）** 深度适配的**亚像素共享边界平面矢量化引擎**。
+**Lumina-IMTVec v3.3.0**（下级工程：`Lumina-Subpixel-Vec`）是面向动漫插画、平涂立绘与 **Lumina Layer Studio（3D 多色浮雕/透光片）** 深度适配的**亚像素共享边界平面矢量化引擎**，现已全面支持 **Windows 与 macOS（Apple Silicon M 系列 + Intel）免环境绿色便携整合包**，且所有版本共用轻量级 WebUI 一键增量热更新。
 
-v3.2.2 彻底弃用易导致细线断裂与伪影的激进 Real-CUGAN 超分去噪及旧 4:2:0 启发式去串色方案，升级为 **0 MB「V5 先行结构化重建」（无振铃 2× + 亮度引导 4:2:0 色度对齐 + V5 屏障测地线域变换 + 2D 净锚冲击锐化）+ 分区核心侵蚀/脊心加权逆 PSF 填色 + S-CIELAB & CIEDE2000 JND 感知并色**（完整包体积锐减 ~50%，支持 C++17 与纯 Python 双轨运行），内置 **0 MB 零权重自动抠图去底与等距自定义有色厚边** 及**独立后置更新进程双轨热更新体系**，采用 **Apple HIG macOS 创意工作室 WebUI**，默认输出**纯平涂渐变分阶、顶层零 `<g>` 扁平共享边界 SVG**。
+v3.3.0 采用 **0 MB「V5 先行结构化重建」（无振铃 2× + 亮度引导 4:2:0 色度对齐 + V5 屏障测地线域变换 + 2D 净锚冲击锐化）+ 核心/脊心加权逆 PSF 填色 + S-CIELAB & CIEDE2000 JND 感知并色**，内置 **0 MB 零权重自动抠图去底与等距自定义有色厚边** 及**独立后置更新进程双轨热更新体系**，提供 **Apple HIG macOS 创意工作室 WebUI**，默认输出**纯平涂渐变分阶、顶层零 `<g>` 扁平共享边界 SVG**。
 
 ---
 
@@ -31,9 +31,16 @@ v3.2.2 彻底弃用易导致细线断裂与伪影的激进 Real-CUGAN 超分去�
 
 ---
 
-## 快速启动（Windows）
+## 快速启动（Windows & macOS）
 
-双击运行 `start_webui.bat`，脚本会优先复用本机已就绪的 Python 环境（不重复下载依赖），若为全新环境则自动初始化隔离 `.venv` 并启动浏览器打开 `http://127.0.0.1:8092`。
+### Windows
+- **免环境绿色整合包（推荐，无 Python / 无加速也能秒开）**：下载 `Lumina-IMTVec-v3.3.0-windows-portable.zip`，解压后直接双击 `start_webui.bat`（自动使用内置 `runtime\python.exe`，零联网启动并打开 `http://127.0.0.1:8092`）。
+- **轻量源码包（已有 Python 环境）**：下载 `Lumina-IMTVec-v3.3.0-windows.zip`，双击 `start_webui.bat`（默认优先清华 PyPI 源自动配置 `.venv`）。
+
+### macOS（Apple Silicon M1–M4 / Intel）
+- 下载对应架构的免环境便携包（Apple Silicon 选 `Lumina-IMTVec-v3.3.0-macos-arm64-portable.tar.gz`，Intel 选 `x86_64`），解压后双击 `start_webui.command`。
+- **首次运行 Gatekeeper 提示**：因开源项目未经 Apple 付费签名公证，若系统提示“无法验证开发者”，在解压目录内打开终端执行一次 `xattr -cr .` 后再双击 `start_webui.command`（或运行 `./start_webui.sh`）即可永久放行。
+- 便携版与轻量版在后续更新中**完全共用同一份 ~585 KB 增量包**，直接在 WebUI 顶部点击绿色「一键下载并安装」即可自动升级且保留内置 `runtime/` 与 `weights/`。
 
 ### 命令行调用（CLI）
 

@@ -1,7 +1,7 @@
 [project]
 name = "lumina-imtvec"
-version = "3.2.2"
-description = "Lumina-IMTVec (Subpixel-Vec v3.2): 0-MB V5-First Zero-Line-Break Restoration + Two-Stage Line-Boundary CNN + JND Perceptual Merging + Dual-Track Auto-Updater + Lumina Layer Studio Native Planar SVG Engine"
+version = "3.3.0"
+description = "Lumina-IMTVec (Subpixel-Vec v3.3): Cross-Platform Win/macOS Zero-Env Portable + 0-MB V5-First Zero-Line-Break Restoration + JND Perceptual Merging + Dual-Track Auto-Updater + Lumina Layer Studio Native Planar SVG Engine"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

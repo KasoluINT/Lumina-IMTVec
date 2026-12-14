@@ -1,0 +1,203 @@
+name: Build & Verify macOS Zero-Env Portable Releases
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build & attach macOS portable bundles to (e.g. v3.3.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+            triple: aarch64-apple-darwin
+          - os: macos-15-intel
+            arch: x86_64
+            triple: x86_64-apple-darwin
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          TAG="${INPUT_TAG:-$EVENT_TAG}"
+          if [[ -z "$TAG" ]]; then
+            echo "Could not resolve release tag" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Building macOS (${{ matrix.arch }}) portable bundle for $TAG"
+
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Fetch active ONNX weights from release archive
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          mkdir -p _dl weights
+          gh release download "$TAG" --repo "${{ github.repository }}" --pattern 'Lumina-IMTVec-*-windows.zip' --dir _dl
+          python3 - <<'PY'
+          import zipfile
+          from pathlib import Path
+          zips = list(Path("_dl").glob("*.zip"))
+          assert zips, "No windows lite zip found to extract ONNX weights"
+          count = 0
+          with zipfile.ZipFile(zips[0], "r") as zf:
+              for info in zf.infolist():
+                  norm = info.filename.replace("\\", "/")
+                  if "/weights/" in norm and norm.endswith(".onnx"):
+                      rel = norm.split("/weights/", 1)[1]
+                      dst = Path("weights") / rel
+                      dst.parent.mkdir(parents=True, exist_ok=True)
+                      dst.write_bytes(zf.read(info.filename))
+                      count += 1
+          print(f"Extracted {count} ONNX weight files")
+          assert count >= 3
+          PY
+          rm -rf _dl
+          ls -lh weights/
+
+      - name: Compile native macOS C++17 accelerator (.dylib)
+        run: |
+          clang++ -dynamiclib -fPIC -O3 -std=c++17 \
+            -arch ${{ matrix.arch }} \
+            -mmacosx-version-min=12.0 \
+            -Wl,-install_name,@loader_path/_subpixel_accel_cpp.dylib \
+            core/subpixel_accel_cpp.cpp \
+            -o core/_subpixel_accel_cpp.dylib
+          file core/_subpixel_accel_cpp.dylib
+          ls -lh core/_subpixel_accel_cpp.dylib
+
+      - name: Download relocatable Python 3.12 standalone runtime
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          python3 - <<'PY'
+          import json, os, tarfile, urllib.request
+          from pathlib import Path
+
+          triple = os.environ["TRIPLE"]
+          tok = os.environ.get("GH_TOKEN", "")
+          hdrs = {"User-Agent": "Lumina-IMTVec-CI/3.3.0", "Accept": "application/vnd.github+json"}
+          if tok:
+              hdrs["Authorization"] = f"Bearer {tok}"
+
+          req = urllib.request.Request(
+              "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest",
+              headers=hdrs,
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              rel = json.loads(resp.read().decode("utf-8"))
+
+          suffix = f"-{triple}-install_only_stripped.tar.gz"
+          matches = [
+              a for a in rel.get("assets", [])
+              if a["name"].startswith("cpython-3.12.") and a["name"].endswith(suffix)
+          ]
+          assert matches, f"No cpython-3.12 {suffix} asset found in python-build-standalone latest"
+          asset = matches[0]
+          print(f"Downloading {asset['name']} ({asset['size']/1048576:.1f} MB)...", flush=True)
+          dl_req = urllib.request.Request(asset["browser_download_url"], headers={"User-Agent": "Lumina-IMTVec-CI/3.3.0"})
+          with urllib.request.urlopen(dl_req, timeout=120) as r:
+              Path("py_standalone.tar.gz").write_bytes(r.read())
+          PY
+          mkdir -p _py_tmp
+          tar -xzf py_standalone.tar.gz -C _py_tmp
+          mv _py_tmp/python runtime
+          rm -rf _py_tmp py_standalone.tar.gz
+          ./runtime/bin/python3 --version
+
+      - name: Install offline runtime dependencies into portable runtime/
+        run: |
+          PYTHONNOUSERSITE=1 ./runtime/bin/python3 -m pip install --no-cache-dir --disable-pip-version-check --only-binary=:all: -r requirements.txt
+          # Trim bytecode caches only (never delete third-party `testing`/`tests` packages imported by numpy/scipy)
+          find runtime/lib/python3.12/site-packages -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+          du -sh runtime
+
+      - name: Run real macOS check-only & 18/18 dual-track contract tests
+        run: |
+          chmod +x start_webui.sh start_webui.command
+          PYTHONNOUSERSITE=1 ./start_webui.sh --check-only
+          echo "=== macOS C++17 Native Track (18/18) ==="
+          PYTHONNOUSERSITE=1 LUMINA_DISABLE_CPP=0 ./runtime/bin/python3 -B tests/test_subpixel_v3.py
+          echo "=== macOS Pure-Python Fallback Track (18/18) ==="
+          PYTHONNOUSERSITE=1 LUMINA_DISABLE_CPP=1 ./runtime/bin/python3 -B tests/test_subpixel_v3.py
+
+      - name: Package relocatable macOS portable archive and test from isolated folder
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          BUNDLE="Lumina-IMTVec-${TAG}-macos-${ARCH}-portable"
+          ARCHIVE="${BUNDLE}.tar.gz"
+          rm -rf "_pkg"
+          mkdir -p "_pkg/${BUNDLE}"
+
+          for item in assets core tests weights CHANGELOG.md COMMERCIAL-LICENSE.md LICENSE LICENSE-APACHE-2.0 NOTICE README.md THIRD_PARTY_LICENSES.md cli.py index.html pyproject.toml requirements.txt start_webui.command start_webui.sh webui.py; do
+            if [[ -e "$item" ]]; then
+              cp -a "$item" "_pkg/${BUNDLE}/"
+            fi
+          done
+          cp -a runtime "_pkg/${BUNDLE}/"
+          # Clean any __pycache__ or Windows DLL from macOS bundle
+          find "_pkg/${BUNDLE}" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+          rm -f "_pkg/${BUNDLE}/core/_subpixel_accel_cpp.dll"
+
+          export BUNDLE_DIR="${BUNDLE}"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          bundle = os.environ["BUNDLE_DIR"]
+          txt = (
+              "Lumina-IMTVec macOS Zero-Setup Portable Edition\n"
+              "================================================\n"
+              "1. Double-click `start_webui.command` to launch WebUI (no Python install needed!).\n"
+              "2. First-time Gatekeeper notice (unsigned open-source app):\n"
+              "   If macOS blocks the launch, open Terminal inside this folder and run ONCE:\n"
+              "       xattr -cr .\n"
+              "   Then double-click `start_webui.command` (or run `./start_webui.sh`).\n"
+              "3. Future updates:\n"
+              "   Open WebUI and click the green \"一键下载并安装\" banner to apply ~585 KB\n"
+              "   incremental updates without re-downloading `runtime/` or `weights/`.\n"
+          )
+          (Path("_pkg") / bundle / "README_MACOS.txt").write_text(txt, encoding="utf-8")
+          PY
+
+          chmod +x "_pkg/${BUNDLE}/start_webui.sh" "_pkg/${BUNDLE}/start_webui.command"
+          tar -czf "${ARCHIVE}" -C _pkg "${BUNDLE}"
+          ls -lh "${ARCHIVE}"
+          shasum -a 256 "${ARCHIVE}"
+
+          # Isolated relocation smoke test (different path with spaces & CJK chars)
+          ISO_DIR="$(mktemp -d)/测试便携 Mac"
+          mkdir -p "$ISO_DIR"
+          tar -xzf "${ARCHIVE}" -C "$ISO_DIR"
+          PATH="/usr/bin:/bin" PYTHONNOUSERSITE=1 "$ISO_DIR/${BUNDLE}/start_webui.sh" --check-only
+
+      - name: Upload macOS portable archive to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          ARCHIVE="Lumina-IMTVec-${TAG}-macos-${ARCH}-portable.tar.gz"
+          gh release upload "$TAG" "$ARCHIVE" --repo "${{ github.repository }}" --clobber

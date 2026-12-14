@@ -1,5 +1,20 @@
 # Changelog
 
+## [3.3.0] - 2026-12-14 — Windows & macOS Zero-Env Portable Editions + Cross-Platform Shared Incremental Auto-Updates
+- **Windows Zero-Setup Portable Edition (`Lumina-IMTVec-v3.3.0-windows-portable.zip`)**:
+  - Bundles official relocatable **Windows Embeddable Python 3.12 (`runtime/`)** with all production dependencies preinstalled offline (`numpy`, `pillow`, `opencv-python-headless`, `scipy`, `scikit-image`, `onnxruntime-directml`, `resvg-py`, plus `vcruntime140.dll`), requiring **zero Python installation, zero pip/uv downloads, and zero proxy/accelerator**.
+  - Verified inside an isolated Chinese-character directory with system `PATH` stripped (zero system Python), passing `webui.py --check-only` and all 18/18 contract tests out of the box.
+- **Full macOS Support (`arm64` Apple Silicon & `x86_64` Intel Zero-Env Portable Editions)**:
+  - Adds double-click macOS launchers (`start_webui.command` & `start_webui.sh`, strict Unix LF) with `runtime/bin/python3` priority, missing-weights guardrails, Tsinghua PyPI mirror fallback, and automatic browser launch.
+  - Updates `core/subpixel_accel_cpp.py` to natively load `_subpixel_accel_cpp.dylib` on macOS and compile via Apple `clang++` (`-dynamiclib -O3 -std=c++17`) when building locally.
+  - Adds GitHub Actions real-Mac CI workflow (`.github/workflows/build-macos-release.yml` on `macos-15` Apple Silicon & `macos-15-intel`) compiling native `.dylib`, bundling relocatable Python 3.12 `runtime/`, running all 18/18 dual-track tests live on macOS, and uploading both portable archives to Releases.
+- **100% Shared Incremental Updates Across Portable, Lite, Windows & macOS (`core/updater.py`, `start_webui.bat`)**:
+  - Adds `"runtime"` to `_PROTECTED_TOP` so in-WebUI 1-click incremental updates (`~585 KB` `update-patch-v3.3.x-no-weights.zip`) never touch bundled Python runtimes, `weights/`, or `data/`, while preserving POSIX executable bits (`chmod +x`) on updated `.sh`/`.command` scripts.
+  - `start_webui.bat` prioritizes `runtime\python.exe` (`PYTHONNOUSERSITE=1`) and switches Lite-edition dependency installation to try Tsinghua PyPI mirror first.
+  - Existing `v3.2.0 / v3.2.1 / v3.2.2` users continue receiving seamless 1-click WebUI incremental updates to `v3.3.0`.
+
+---
+
 ## [3.2.2] - 2026-12-14 — 0-MB V5-First Zero-Line-Break Restoration, Core/Spine Color Reconstruction & Retained JND
 - **Retire Aggressive Real-CUGAN SR-Denoising -> 0-MB V5-First Structure-Guided Restoration (`core/preprocess.py`, `core/vectorizer.py`)**:
   - Reverses the front-end pipeline order so V5 two-stage line-boundary CNN runs **first** on the untouched original `1×` image, locking 100% of thin/faint hairlines (`skel_2x`) before any smoothing or restoration runs.

@@ -910,8 +910,8 @@ def test_dual_track_updater_contract() -> None:
             pass
         assert (root / "core" / "vectorizer.py").read_text(encoding="utf-8") == "# old"
 
-        # Zip-Slip & protected directory entries must be rejected
-        for bad_name in ("../escape.py", "weights/evil.onnx", ".venv/evil.py", "data/jobs.json"):
+        # Zip-Slip & protected directory entries must be rejected (including portable runtime/)
+        for bad_name in ("../escape.py", "weights/evil.onnx", ".venv/evil.py", "runtime/python.exe", "data/jobs.json"):
             bad_buf = io.BytesIO()
             with zipfile.ZipFile(bad_buf, "w") as zf:
                 zf.writestr(bad_name, b"evil")
@@ -920,6 +920,12 @@ def test_dual_track_updater_contract() -> None:
                 raise AssertionError(f"Unsafe entry {bad_name} must be rejected")
             except ValueError:
                 pass
+
+        # macOS launcher scripts must be allowed by v3.3.0+ updater
+        from core.updater import validate_patch_member
+        assert validate_patch_member("start_webui.command") == "start_webui.command"
+        assert validate_patch_member("start_webui.sh") == "start_webui.sh"
+        assert validate_patch_member("core/_subpixel_accel_cpp.dylib") == "core/_subpixel_accel_cpp.dylib"
 
         # Valid patch with simulated locked DLL: updates vectorizer, skips identical index.html, stages DLL.pending
         res = apply_patch_zip_bytes(

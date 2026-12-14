@@ -4,7 +4,7 @@ setlocal EnableExtensions
 cd /d "%~dp0"
 
 echo ====================================================================
-echo   Lumina-IMTVec - Subpixel-Vec Studio v3.2.2 (V5-First + C++17 + Lumina Native)
+echo   Lumina-IMTVec - Subpixel-Vec Studio v3.3.0 (Win/macOS Portable + V5-First + C++17)
 echo ====================================================================
 
 :: Guardrail: detect accidental standalone launch of an incremental patch folder without weights\
@@ -14,7 +14,7 @@ if not "%~1"=="--check-only" (
         echo [Notice] Missing weights\ ONNX models in current folder!
         echo          This folder looks like an incremental patch ^(no-weights^), NOT a full install.
         echo          - Already installed v3.1.x / v3.2.x? Use apply_patch.bat to update your old folder.
-        echo          - First-time install? Download Lumina-IMTVec-v3.2.2-windows.zip ^(full ~14 MB^).
+        echo          - First-time install? Download Lumina-IMTVec-v3.3.0-windows-portable.zip ^(zero-setup^) or Lumina-IMTVec-v3.3.0-windows.zip.
         echo.
         if exist "%~dp0apply_patch.bat" (
             echo Launching apply_patch.bat to help you update your existing installation...
@@ -27,10 +27,18 @@ if not "%~1"=="--check-only" (
     )
 )
 
+set "PORTABLE_PY=%~dp0runtime\python.exe"
 set "VENV_PY=%~dp0.venv\Scripts\python.exe"
 set "UV_EXE=%~dp0.tools\uv.exe"
 set "PY="
 set "DEPS_CHECK=import numpy, PIL, cv2, scipy, skimage, onnxruntime, resvg_py"
+
+:: 0. Prefer zero-setup bundled portable Python runtime (0 network, 0 system Python required)
+if exist "%PORTABLE_PY%" (
+    set "PY=%PORTABLE_PY%"
+    set "PYTHONNOUSERSITE=1"
+    goto :launch
+)
 
 :: 1. Prefer already-ready local .venv
 if exist "%VENV_PY%" (
@@ -107,11 +115,11 @@ set "PY=%VENV_PY%"
 :check_deps
 "%PY%" -c "%DEPS_CHECK%" >nul 2>nul
 if errorlevel 1 (
-    echo [Setup] Installing required dependencies from requirements.txt...
-    "%PY%" -m pip install --disable-pip-version-check -r requirements.txt
+    echo [Setup] Installing required dependencies via Tsinghua PyPI mirror...
+    "%PY%" -m pip install --disable-pip-version-check -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt
     if errorlevel 1 (
-        echo [Setup] Default PyPI failed, retrying via Tsinghua PyPI mirror...
-        "%PY%" -m pip install --disable-pip-version-check -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt
+        echo [Setup] Mirror failed, retrying via default PyPI...
+        "%PY%" -m pip install --disable-pip-version-check -r requirements.txt
     )
     "%PY%" -c "%DEPS_CHECK%" >nul 2>nul
     if errorlevel 1 (

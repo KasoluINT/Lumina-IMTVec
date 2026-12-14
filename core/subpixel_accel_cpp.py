@@ -15,6 +15,7 @@ from collections import Counter
 import ctypes
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import threading
@@ -145,11 +146,19 @@ def _setup_signatures(lib: ctypes.CDLL) -> None:
         lib.v5_2d_clean_shock_c.restype = None
 
 
+def _native_lib_ext() -> str:
+    if os.name == "nt":
+        return ".dll"
+    if sys.platform == "darwin":
+        return ".dylib"
+    return ".so"
+
+
 def build_dll(force: bool = False) -> Path:
-    """Compile portable baseline x86-64 `_subpixel_accel_cpp.dll` (or `.so`) using ziglang C++17."""
+    """Compile portable native C++17 accelerator (`_subpixel_accel_cpp.dll` / `.dylib` / `.so`)."""
     here = Path(__file__).resolve().parent
     src = here / "subpixel_accel_cpp.cpp"
-    ext = ".dll" if os.name == "nt" else ".so"
+    ext = _native_lib_ext()
     dll_path = here / f"_subpixel_accel_cpp{ext}"
     if not force and dll_path.is_file() and dll_path.stat().st_mtime >= src.stat().st_mtime - 0.5:
         return dll_path
@@ -161,6 +170,12 @@ def build_dll(force: bool = False) -> Path:
                 sys.executable, "-m", "ziglang", "c++",
                 "-target", "x86_64-windows-gnu", "-mcpu=x86_64",
                 "-shared", "-O3", "-g0", "-std=c++17",
+                str(src), "-o", str(tmp),
+            ]
+        elif sys.platform == "darwin" and shutil.which("clang++"):
+            cmd = [
+                "clang++", "-dynamiclib", "-fPIC", "-O3", "-std=c++17",
+                "-Wl,-install_name,@loader_path/_subpixel_accel_cpp.dylib",
                 str(src), "-o", str(tmp),
             ]
         else:
@@ -195,8 +210,12 @@ def _get_dll() -> ctypes.CDLL | None:
             return None
         _TRIED = True
         here = Path(__file__).resolve().parent
-        ext = ".dll" if os.name == "nt" else ".so"
+        ext = _native_lib_ext()
         dll_path = here / f"_subpixel_accel_cpp{ext}"
+        if not dll_path.is_file() and sys.platform == "darwin":
+            alt_so = here / "_subpixel_accel_cpp.so"
+            if alt_so.is_file():
+                dll_path = alt_so
         src = here / "subpixel_accel_cpp.cpp"
         need_build = (not dll_path.is_file()) or (src.is_file() and src.stat().st_mtime > dll_path.stat().st_mtime + 1.0)
         if need_build and src.is_file():
