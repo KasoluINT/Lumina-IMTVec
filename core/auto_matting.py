@@ -250,9 +250,10 @@ def compute_zero_weight_bg_mask_1x(
                 if float(v5_bnd[rim].mean()) >= 0.36:
                     bg |= mh
 
-    # Absorb 1px outer AA transition pixels touching bg that are still background-colored (not line peak)
+    # Absorb 1px outer AA transition pixels touching bg ONLY when clearly background-colored & off-edge
+    # (strict v5_bnd < 0.35 prevents uneven 1x nibbling into slanted foreground AA silhouettes)
     dil_bg = cv2.dilate(bg.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
-    bg |= dil_bg & (~bg) & (dist <= tol * 1.15) & (v5_bnd < 0.55)
+    bg |= dil_bg & (~bg) & (dist <= tol * 0.90) & (v5_bnd < 0.35)
 
     return bg, mode_desc
 
@@ -308,7 +309,9 @@ def snap_bg_mask_to_planar_regions_2x(
     is_small = cnt_r <= float(small_area_2x)
     reg_drop = (mean_bg >= 0.88) | (is_small & (mean_bg >= 0.52))
     reg_keep = (mean_bg <= 0.08) | (is_small & (mean_bg < 0.52))
-    return np.where(reg_drop[reg_2x], True, np.where(reg_keep[reg_2x], False, bg_prob_2x >= 0.50))
+    # Smooth fallback cut so any rare giant mixed region never falls back to a raw 1x staircase
+    bg_fallback_2x = cv2.GaussianBlur(bg_prob_2x, (5, 5), 1.0) >= 0.50
+    return np.where(reg_drop[reg_2x], True, np.where(reg_keep[reg_2x], False, bg_fallback_2x))
 
 
 def add_colored_outer_border_2x(
@@ -360,8 +363,9 @@ def add_colored_outer_border_2x(
     new_reg_2x = np.where(border_mask_2x, border_rid, reg_2x).astype(np.int32)
     new_reg_pal = np.append(reg_pal, np.int32(border_pal_idx)).astype(np.int32)
 
-    # Paint clean synthetic anti-aliased edge on `sr_2x` ONLY inside original `trans_2x`
-    # so planar graph subpixel iso-contour pull follows the exact circular Euclidean offset `dist_eff == radius_2x`!
+    # Paint synthetic anti-aliased edge on `sr_2x` ONLY near the OUTER contour of the colored border
+    # (`dist_eff >= inner_keep`), leaving the INNER foreground-to-border AA transition 100% untouched
+    # so planar graph subpixel iso-contour pull reconstructs silky-smooth curves on BOTH inner & outer seams!
     luma_b = 0.299 * br + 0.587 * bg_c + 0.114 * bb
     outer_bg_val = 28.0 if luma_b >= 128.0 else 228.0
     aa_cov = np.clip(0.5 + (radius_2x - dist_eff) * 0.75, 0.0, 1.0)
@@ -372,7 +376,17 @@ def add_colored_outer_border_2x(
         0,
         255,
     ).astype(np.uint8)
-    new_sr_2x = np.where(trans_2x[:, :, None], synth_rgb, sr_2x)
+    inner_keep = max(0.5, min(radius_2x - 4.0, radius_2x * 0.50)) if radius_2x >= 5.0 else (radius_2x * 0.45)
+    ramp_w = max(0.6, min(2.0, radius_2x - inner_keep - 1.0))
+    outer_w = np.where(trans_2x, np.clip((dist_eff - inner_keep) / ramp_w, 0.0, 1.0), 0.0).astype(np.float32)
+    new_sr_2x = np.clip(
+        np.rint(
+            sr_2x.astype(np.float32) * (1.0 - outer_w[:, :, None])
+            + synth_rgb.astype(np.float32) * outer_w[:, :, None]
+        ),
+        0,
+        255,
+    ).astype(np.uint8)
 
     # Mark crisp silhouette boundary at the outer edge of the colored border in 1x v5 boundary field
     h1, w1 = v5_bnd_1x.shape

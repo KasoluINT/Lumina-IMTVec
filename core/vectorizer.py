@@ -372,13 +372,19 @@ def vectorize_image_subpixel(
         )
         if bool(np.any(bg_1x_cand)):
             auto_bg_1x = bg_1x_cand
-            bg_2x_init = cv2.resize(auto_bg_1x.astype(np.uint8), (w2, h2), interpolation=cv2.INTER_NEAREST) > 0
-            sr_2x = despill_foreground_2x(sr_2x, bg_2x_init, max_dist_2x=5.0)
-            k3 = np.ones((3, 3), dtype=np.uint8)
-            sil_m = (cv2.dilate(auto_bg_1x.astype(np.uint8), k3) != cv2.erode(auto_bg_1x.astype(np.uint8), k3)).astype(
-                np.float32
-            )
-            v4.boundary = np.maximum(v4.boundary, sil_m * 0.92)
+            # Pre-despill & gentle silhouette wall reinforcement ONLY on fake checkerboard backgrounds
+            # (whose alternating gray/white tiles bleed across foreground edges). On clean solid/gradient
+            # backgrounds, V5's continuous subpixel boundary + Stage-3 AA unmixing already produce razor-smooth
+            # silhouettes — applying 1x INTER_NEAREST despill + 1x binary `sil_m * 0.92` bakes jagged teeth ("毛边")!
+            if matting_used.startswith("checkerboard"):
+                bg_prob_2x = cv2.resize(auto_bg_1x.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
+                bg_2x_init = cv2.GaussianBlur(bg_prob_2x, (5, 5), 1.0) >= 0.50
+                sr_2x = despill_foreground_2x(sr_2x, bg_2x_init, max_dist_2x=5.0)
+                k3 = np.ones((3, 3), dtype=np.uint8)
+                sil_m = (
+                    cv2.dilate(auto_bg_1x.astype(np.uint8), k3) != cv2.erode(auto_bg_1x.astype(np.uint8), k3)
+                ).astype(np.float32)
+                v4.boundary = np.maximum(v4.boundary, cv2.GaussianBlur(sil_m, (3, 3), 0.7) * 0.75)
 
     # 2b. Scale- & Quality-Adaptive Parameter Resolution (Tier 1 heuristic / Tier 2 ONNX residual model)
     adaptive_cfg = resolve_adaptive_config(
@@ -528,7 +534,7 @@ def vectorize_image_subpixel(
             b_cnt = np.bincount(reg_2x[border_mask_2x].ravel(), minlength=n_cur)
             border_rids = {int(r) for r in range(n_cur) if tot_cnt[r] > 0 and b_cnt[r] > 0.5 * tot_cnt[r]}
 
-    reg_gray = pal_gray[reg_pal]
+    reg_gray = pal_gray[reg_pal].copy()
     reg_plab = pal_plab[reg_pal]
     if gmode == "svg_gradient":
         # Merged gradient regions do NOT have a constant luminosity across their border!
@@ -545,9 +551,12 @@ def vectorize_image_subpixel(
         mu_g = np.bincount(fl_g, weights=g_sr.ravel(), minlength=n_cur) / cnt_g
         var_g = np.maximum(0.0, np.bincount(fl_g, weights=(g_sr.ravel() ** 2), minlength=n_cur) / cnt_g - mu_g * mu_g)
         reg_gray = np.where(np.sqrt(var_g) >= 0.035, -1.0, mu_g).astype(np.float32)
-        for br_id in border_rids:
-            if 0 <= br_id < n_cur:
-                reg_gray[br_id] = pal_gray[reg_pal[br_id]]
+    # Transparent exterior & colored outer border regions carry original background AA on the inner foreground
+    # seam (white, black, colored, or smooth gradient) and synthetic border AA on the outer die-cut seam ->
+    # sample local `sr_2x` flanks (`-1.0`) so BOTH inner & outer seams stay razor-smooth for any bg/border color!
+    for br_id in border_rids | trans_rids:
+        if 0 <= br_id < len(reg_gray):
+            reg_gray[br_id] = -1.0
 
     # 4. Exact Topological Planar Shared-Boundary Graph + Subpixel Iso-Contour & T-Junction Relaxation
     _prog(0.70, "构建亚像素共享边界平面拓扑图与 T 结点平滑...")
