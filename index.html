@@ -2518,10 +2518,14 @@ fetch('/api/info', { cache: 'no-store' }).then(r => r.json()).then(info => {
   const vStr = 'v' + (info.release_version || '3.3.1');
   currentReleaseBuild = String(info.release_build || '');
   $('verPill').dataset.baseVer = vStr;
+  if (currentReleaseBuild) {
+    $('verPill').title = `点击检查 GitHub 最新版本（当前 ${vStr} · build ${currentReleaseBuild}）`;
+  }
   if (!$('verPill').textContent.includes('·')) $('verPill').textContent = vStr;
   if (sessionStorage.getItem('lumina_just_updated') === '1') {
     sessionStorage.removeItem('lumina_just_updated');
-    showToast(`已完成增量热更新（当前 ${vStr}，原有模型与历史记录已完整保留）`, 'info');
+    const buildSuffix = currentReleaseBuild ? ` (${currentReleaseBuild})` : '';
+    showToast(`已完成增量热更新（当前 ${vStr}${buildSuffix}，原有模型与历史记录已完整保留）`, 'info');
   }
   const cpp = $('cppChip');
   if (info.cpp_available) {
@@ -2654,12 +2658,15 @@ async function checkRemoteUpdate(manual = false) {
         const isInc = u.update_kind === 'incremental' && Boolean(u.can_auto_install);
         const banner = $('updateBanner');
         const autoBtn = $('updateAutoBtn');
+        const isSameVerHotfix = Boolean(u.latest_build) && String(u.latest_version) === String(u.current_version);
         banner.classList.toggle('is-incremental', isInc);
         if (isInc) {
           const sizeStr = u.patch_size_kb ? `约 ${Math.round(u.patch_size_kb)} KB` : '轻量补丁';
           const sumStr = u.summary ? ` · ${u.summary}` : '';
-          $('updateKindTag').textContent = '增量热更新';
-          $('updateText').textContent = `发现增量更新 v${u.latest_version}（${sizeStr}，无需重下模型${sumStr}）`;
+          $('updateKindTag').textContent = isSameVerHotfix ? '补丁热更新' : '增量热更新';
+          $('updateText').textContent = isSameVerHotfix
+            ? `发现 v${u.latest_version} 补丁热更新 (${u.latest_build})（${sizeStr}，无需重下模型${sumStr}）`
+            : `发现增量更新 v${u.latest_version}（${sizeStr}，无需重下模型${sumStr}）`;
           autoBtn.hidden = false;
           autoBtn.disabled = false;
           autoBtn.textContent = '一键下载并安装';
@@ -2681,7 +2688,7 @@ async function checkRemoteUpdate(manual = false) {
         }
         pill.classList.add('has-update');
         pill.textContent = isInc
-          ? `${baseVer} · 有增量更新`
+          ? (isSameVerHotfix ? `${baseVer} · 有补丁热更` : `${baseVer} · 有增量更新`)
           : `${baseVer} · 有大版本 v${u.latest_version}`;
       } else {
         pill.classList.remove('has-update');

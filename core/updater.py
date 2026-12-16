@@ -30,7 +30,7 @@ import urllib.request
 import zipfile
 from typing import Callable
 
-RELEASE_BUILD = "20261216.2"
+RELEASE_BUILD = "20261216.3"
 
 _UPDATE_CACHE_TTL_OK = 600.0
 _UPDATE_CACHE_TTL_FAIL = 15.0
@@ -166,7 +166,10 @@ def _fetch_patch_manifest(github_repo: str, tag: str, current_version: str) -> d
     ua = f"Lumina-IMTVec/{current_version}"
     url = f"https://github.com/{github_repo}/releases/download/{tag}/patch_manifest.json"
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": ua})
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": ua, "Cache-Control": "no-cache", "Pragma": "no-cache"},
+        )
         with urllib.request.urlopen(req, timeout=8.0) as resp:
             raw = resp.read(65536)
         obj = json.loads(raw.decode("utf-8"))
