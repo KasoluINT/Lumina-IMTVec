@@ -30,7 +30,7 @@ import urllib.request
 import zipfile
 from typing import Callable
 
-RELEASE_BUILD = "20261216.1"
+RELEASE_BUILD = "20261216.2"
 
 _UPDATE_CACHE_TTL_OK = 600.0
 _UPDATE_CACHE_TTL_FAIL = 15.0

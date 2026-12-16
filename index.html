@@ -2166,7 +2166,7 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
 
             <!-- Row 3: Preprocess Mode -->
             <div class="list-row list-row--stack">
-              <div class="row-title">原图结构修复（零断线）</div>
+              <div class="row-title">原图结构修复</div>
               <div class="segmented segmented--full" id="prepRow" role="group" aria-label="原图结构修复预处理">
                 <button type="button" data-prep="auto" aria-pressed="true">自动</button>
                 <button type="button" data-prep="light" aria-pressed="false">轻度</button>
@@ -2189,7 +2189,7 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
               <div class="adv-body">
                 <div class="field-row">
                   <label for="advColors" id="advColorsLabel">色数上限 (8–256)</label>
-                  <input type="number" class="field" id="advColors" min="8" max="256" step="1" value="128">
+                  <input type="number" class="field" id="advColors" min="8" max="256" step="1" value="128" autocomplete="off">
                 </div>
                 <div class="field-row">
                   <span class="field-label-wrap">
@@ -2202,7 +2202,7 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
                       </svg>
                     </button>
                   </span>
-                  <input type="number" class="field" id="advTol" min="0.10" max="1.50" step="0.02" value="0.30">
+                  <input type="number" class="field" id="advTol" min="0.10" max="1.50" step="0.02" value="0.30" autocomplete="off">
                 </div>
                 <div class="field-row">
                   <span class="field-label-wrap">
@@ -2215,7 +2215,7 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
                       </svg>
                     </button>
                   </span>
-                  <input type="number" class="field" id="advMinArea" min="0" max="200" step="1" value="0" placeholder="0=自动">
+                  <input type="number" class="field" id="advMinArea" min="0" max="200" step="1" value="0" placeholder="0=自动" autocomplete="off">
                 </div>
                 <div class="segmented segmented--presets" id="minAreaPresets" role="group" aria-label="最小区块合并快捷预设">
                   <button type="button" class="active" data-min-area="0" aria-pressed="true">自动 (0)</button>
@@ -2224,8 +2224,17 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
                   <button type="button" data-min-area="20" aria-pressed="false">20</button>
                 </div>
                 <div class="field-row" id="advGradRmseRow" hidden>
-                  <label for="advGradRmse">渐变合并 RMSE 阈值</label>
-                  <input type="number" class="field" id="advGradRmse" min="2.0" max="14.0" step="0.2" value="5.8">
+                  <span class="field-label-wrap">
+                    <label for="advGradRmse">渐变合并 RMSE 阈值</label>
+                    <button type="button" class="help-tip" id="gradRmseHelpBtn" aria-label="渐变合并 RMSE 阈值参数说明" aria-describedby="gradRmseTooltip">
+                      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <circle cx="8" cy="8" r="6.3"/>
+                        <path d="M6.3 6.2a1.75 1.75 0 0 1 3.35.65c0 1.05-1.65 1.25-1.65 2.3"/>
+                        <circle cx="8" cy="11.55" r="0.65" fill="currentColor" stroke="none"/>
+                      </svg>
+                    </button>
+                  </span>
+                  <input type="number" class="field" id="advGradRmse" min="2.0" max="14.0" step="0.2" value="5.8" autocomplete="off">
                 </div>
                 <div class="adv-note" id="advNote">点击渐变档位时自动填入色数与容差默认值；最小区块合并默认 0（智能清噪并保护高反差小圆点），切换档位不会重置。</div>
               </div>
@@ -2378,6 +2387,13 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
       <li><strong>数值 &gt; 0（如 4 / 8 / 20 px²）</strong>：强制将小于该面积的所有小区块按最接近色差并入周边大区块，减少碎路径、提升 Lumina 3D 分层打印洁净度。</li>
     </ul>
   </div>
+  <div class="floating-tip glass-hud" id="gradRmseTooltip" role="tooltip" hidden>
+    <div class="floating-tip-title">渐变合并 RMSE 阈值（真 SVG 渐变平滑合并容差）</div>
+    <ul class="floating-tip-list">
+      <li><strong>调小（2.0 – 4.5）</strong>：对色差更敏感，仅合并极平滑过渡区，光影层次与局部细节更锐利，但渐变路径数与文件体积略大。</li>
+      <li><strong>调大（6.8 – 12.0）</strong>：将更大范围的连续光影合为单个线性/径向渐变，过渡更整体、路径更精简；过高可能把相邻不同色块误合并。</li>
+    </ul>
+  </div>
 </div>
 
 <script>
@@ -2479,6 +2495,7 @@ function bindFloatingTooltip(btnId, tipId) {
 }
 bindFloatingTooltip('tolHelpBtn', 'tolTooltip');
 bindFloatingTooltip('minAreaHelpBtn', 'minAreaTooltip');
+bindFloatingTooltip('gradRmseHelpBtn', 'gradRmseTooltip');
 
 // Telemetry popover toggle
 function setPopoverOpen(open) {
@@ -2751,6 +2768,7 @@ function syncGradModeUi() {
   $('tierSummary').textContent = `${ti.label} · ${isGrad ? ti.stops : ti.steps}`;
   $('tierDesc').textContent = isGrad ? ti.gradDesc : ti.desc;
   $('advGradRmseRow').hidden = !isGrad;
+  if (!isGrad && $('gradRmseTooltip')) $('gradRmseTooltip').hidden = true;
   $('advColorsLabel').textContent = isGrad ? '基础色块上限 (8–256)' : '色数上限 (8–256)';
   $('advNote').textContent = isGrad
     ? '真渐变模式下仅限制合并前的基础色块数，不影响渐变平滑过渡；最小区块合并默认 0，切换档位不会重置。'
@@ -2821,7 +2839,15 @@ document.querySelectorAll('#gradGrid button[data-grad]').forEach(b => {
     syncGradModeUi();
   };
 });
+// Always default to pure flat-color mode (`solid`) on fresh page open / bfcache restore
+state.grad = 'solid';
 syncGradModeUi();
+window.addEventListener('pageshow', (e) => {
+  if (e.persisted) {
+    state.grad = 'solid';
+    syncGradModeUi();
+  }
+});
 
 // Sync Apple role="switch" buttons with underlying checkboxes
 const gapChk = $('gapFillerChk');
