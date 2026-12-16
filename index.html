@@ -1813,7 +1813,6 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
   .tb-trailing { grid-column: 2; grid-row: 1; }
   .tb-center { grid-column: 1 / -1; grid-row: 2; width: 100%; }
   .tb-center .segmented { width: 100%; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; }
-  .tb-btn .tb-lbl-long { display: none; }
   .workspace {
     grid-template-columns: 1fr;
     grid-template-rows: auto auto;
@@ -1988,10 +1987,7 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
       <span class="tb-divider" aria-hidden="true"></span>
 
       <div class="dl-group" aria-label="导出作品">
-        <a class="tb-btn disabled" id="dlPureBtn" href="#" title="一键剥离补缝描边层，输出零描边顶层扁平纯填充 SVG（Lumina Studio 最快导入）">
-          <span>Lumina<span class="tb-lbl-long"> 零描边</span></span>
-        </a>
-        <a class="tb-btn disabled" id="dlPngBtn" href="#" title="下载 2 倍高清无损 PNG 渲染图">PNG 2×</a>
+        <a class="tb-btn disabled" id="dlPngBtn" href="#" title="下载 2 倍高清无损 PNG 渲染图">下载高清图</a>
         <a class="tb-btn tb-btn--tinted disabled" id="dlSvgBtn" href="#" title="下载亚像素重构 SVG 文件">
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M8 2.5v7.8M5 7.5l3 3 3-3M2.8 12.8h10.4"/>
@@ -2091,17 +2087,7 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
               </div>
             </div>
 
-            <!-- Row 2: Anti-seam Gap Filler Switch -->
-            <div class="list-row">
-              <div>
-                <div class="row-title" id="gapFillerLbl">消除渲染缝隙</div>
-                <div class="row-sub" id="gapFillerSub">浏览零白缝 · Lumina 导入自动剥离</div>
-              </div>
-              <input type="checkbox" id="gapFillerChk" class="visually-hidden" checked>
-              <button type="button" class="switch" id="gapFillerSwitch" role="switch" aria-checked="true" aria-labelledby="gapFillerLbl"></button>
-            </div>
-
-            <!-- Row 2b: Zero-Weight Auto-Matting Switch -->
+            <!-- Row 2: Zero-Weight Auto-Matting Switch (anti-seam gap filler is always enabled by default) -->
             <div class="list-row">
               <div>
                 <div class="row-title" id="autoMattingLbl">自动抠图去底</div>
@@ -2763,9 +2749,6 @@ function syncGradModeUi() {
   $('gradModeDesc').textContent = isGrad
     ? '原生 <linearGradient> / <radialGradient>（含焦点与椭圆渐变）· 适配广告平面设计 (AI / CorelDRAW / Figma)'
     : '顶层扁平纯平涂色块 · 直通 Lumina 3D 分层打印';
-  $('gapFillerSub').textContent = isGrad
-    ? '网页预览零微缝 · 导出「无描边设计稿」可一键剥离描边'
-    : '浏览零白缝 · Lumina 导入自动剥离';
   $('tierSecTitle').textContent = isGrad ? '真渐变拟合精度' : '渐变分阶档位';
   document.querySelectorAll('#tierGrid [data-tier-sub]').forEach(el => {
     const k = el.dataset.tierSub;
@@ -2855,16 +2838,6 @@ window.addEventListener('pageshow', (e) => {
     syncGradModeUi();
   }
 });
-
-// Sync Apple role="switch" buttons with underlying checkboxes
-const gapChk = $('gapFillerChk');
-const gapSwitch = $('gapFillerSwitch');
-function syncGapSwitch(checked) {
-  gapChk.checked = Boolean(checked);
-  gapSwitch.setAttribute('aria-checked', String(gapChk.checked));
-}
-gapSwitch.onclick = () => syncGapSwitch(!gapChk.checked);
-gapChk.onchange = () => syncGapSwitch(gapChk.checked);
 
 // Zero-weight Auto-Matting & Colored Outer Die-Cut Border controls
 const mattingChk = $('autoMattingChk');
@@ -3010,7 +2983,7 @@ async function submitJob(reprocessId = null) {
   fd.append('output_profile', state.grad === 'solid' ? 'lumina' : 'standard');
   fd.append('auto_params', 'model');
   fd.append('preprocess_mode', state.prep);
-  fd.append('gap_filler_width', $('gapFillerChk').checked ? '1.0' : '0.0');
+  fd.append('gap_filler_width', '1.0');
   fd.append('auto_matting', $('autoMattingChk').checked ? '1' : '0');
   fd.append('matting_remove_holes', $('mattingHolesChk').checked ? '1' : '0');
   const mTol = Math.max(6, Math.min(64, Math.round(parseFloat($('mattingTolInput').value) || 24)));
@@ -3375,15 +3348,8 @@ function loadJobIntoStage(rec) {
     summaryEl.appendChild(document.createTextNode(`${midSum} · ${rec.seconds ? rec.seconds + 's' : '—'}`));
 
     $('dlSvgBtn').href = `/file/${rec.id}/svg?download=1`;
-    $('dlPureBtn').href = `/file/${rec.id}/svg?pure_fill=1&download=1`;
-    $('dlPureBtn').innerHTML = isTrueGrad
-      ? '<span>无描边<span class="tb-lbl-long"> 设计稿</span></span>'
-      : '<span>Lumina<span class="tb-lbl-long"> 零描边</span></span>';
-    $('dlPureBtn').title = isTrueGrad
-      ? '一键剥离预览防缝描边层，保留全部 <defs> 线性/径向渐变（最适配 AI / CorelDRAW / Figma）'
-      : '一键剥离补缝描边层，输出零描边顶层扁平纯填充 SVG（Lumina Studio 最快导入）';
     $('dlPngBtn').href = `/file/${rec.id}/png?scale=2&download=1`;
-    ['dlSvgBtn', 'dlPureBtn', 'dlPngBtn'].forEach(id => $(id).classList.remove('disabled'));
+    ['dlSvgBtn', 'dlPngBtn'].forEach(id => $(id).classList.remove('disabled'));
   } else if (rec.status === 'error') {
     showToast(rec.error || '该记录处理未完成，可点击左侧「重算当前作品」或删除', 'error');
   }
@@ -3558,7 +3524,7 @@ function resetStageToEmpty() {
   ['mPsnr', 'mReg', 'mChain', 'mCol', 'mGrad', 'mCmd', 'mSize', 'mTime'].forEach(id => { $(id).textContent = '—'; });
   $('hudSummary').textContent = '指标详情';
   setPopoverOpen(false);
-  ['dlSvgBtn', 'dlPureBtn', 'dlPngBtn'].forEach(id => {
+  ['dlSvgBtn', 'dlPngBtn'].forEach(id => {
     $(id).classList.add('disabled');
     $(id).setAttribute('href', '#');
   });
