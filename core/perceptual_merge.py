@@ -1461,7 +1461,28 @@ def unify_same_stroke_colors_2x(
             min_okc, max_okc = min(okcu, okcv), max(okcu, okcv)
             if min_okl < 0.42 and (max_okl - min_okl) > 0.085 and max_okc >= 0.125 and min_okc < 0.82 * max_okc:
                 return False, 0.0
-            # Guard 3: Vivid crimson/red (`a > 1.35*b, G <= 0.32*R`) vs warm brown/ochre/dark ink (`a <= 1.22*b` or `G >= 0.36*R`)
+            # Guard 2b: Warm golden/olive-brown pupil/iris core (OKLab b* >= 0.030, G - B >= 14) must
+            # never collapse into a darker cool/neutral black eyelash or hair outline (b* <= 0.012,
+            # G - B <= 4, dL_ok >= 0.08), keeping the upper eyelash arch clean and the round pupil distinct.
+            if (
+                max_okc >= 0.042
+                and abs(lu_ok - lv_ok) >= 0.08
+                and (
+                    (
+                        float(oku[2]) >= 0.030
+                        and (float(rgbu[1]) - float(rgbu[2])) >= 14.0
+                        and float(okv[2]) <= 0.012
+                        and (float(rgbv[1]) - float(rgbv[2])) <= 4.0
+                    )
+                    or (
+                        float(okv[2]) >= 0.030
+                        and (float(rgbv[1]) - float(rgbv[2])) >= 14.0
+                        and float(oku[2]) <= 0.012
+                        and (float(rgbu[1]) - float(rgbu[2])) <= 4.0
+                    )
+                )
+            ):
+                return False, 0.0
             def _is_vivid_red(ok_v: np.ndarray, rgb_v: np.ndarray) -> bool:
                 return (
                     float(ok_v[1]) >= 0.125
@@ -1542,10 +1563,14 @@ def unify_same_stroke_colors_2x(
 
             if w_ratio > 0.28 and not (cov_v >= 0.80 and w_ratio <= 0.48):
                 continue
-            # Never swallow a compact round/oval enclosed dot (`P^2 / (4*pi*A) < 1.65`) into a surrounding stroke arm
+            # Never swallow a compact round/oval enclosed dot or eye pupil (`P^2 / (4*pi*A) < 2.05`) into a
+            # surrounding stroke arm or large dark eyelash/hair region unless they are nearly identical color.
             circ_inv_v = float(perim_arr[v] * perim_arr[v]) / max(12.56637 * float(areas[v]), 1.0)
             if w_ratio >= 0.24 and circ_inv_v < 1.65:
                 continue
+            if int(areas[v]) <= 240 and circ_inv_v < 2.05 and int(areas[u]) >= 4 * int(areas[v]):
+                if ciede2000_scalar(*mean_lab[u], *mean_lab[v]) > 7.0:
+                    continue
 
             ok_pair, eff_thr = _strokes_color_ok(
                 mean_lab[u], mean_lab[v],
@@ -2411,6 +2436,14 @@ def merge_parallel_optical_split_bands_2x(
             cs = mean_srgb[s]
             pm = perim_f[m]
             am = int(areas[m])
+            a_s = int(areas[s])
+            # Only protect genuine 2D pupil/iris cores where BOTH adjacent bands are thick (`r_m >= 1.55`)
+            # and compact (`areas <= 400`), so thin/medium eyelash & outline AA skirts (`r_m < 1.55`) stay
+            # 100% as smooth and cleanly unified as v3.3.0!
+            if float(r_m[m]) >= 1.55 and float(r_m[s]) >= 1.55 and am <= 400 and a_s <= 400:
+                return False, thr
+            if am > int(1.35 * a_s):
+                return False, thr
             lm = float(mean_L[m])
             ls = float(mean_L[s])
             for w_mb, b in adj[m]:

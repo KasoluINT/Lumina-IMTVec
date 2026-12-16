@@ -34,6 +34,7 @@ def solve_inverse_psf_colors_2x(
     sr_clean_2x: np.ndarray,
     *,
     skel_2x: np.ndarray | None = None,
+    bnd_2x: np.ndarray | None = None,
     sigma_psf_2x: float = 0.70,
     gamma: float = 0.35,
     n_iters: int = 5,
@@ -51,7 +52,9 @@ def solve_inverse_psf_colors_2x(
     inv_a = 1.0 / np.maximum(areas, 1.0)
 
     # Interior core weighting: pixels strictly away from region boundaries (`>= 1..2 subpx`)
-    # carry 2.5x..4.0x weight so compartment anchors naturally ignore boundary AA / 4:2:0 fringes.
+    # carry 2.5x..4.0x weight so hard-edged compartment anchors ignore boundary AA / 4:2:0 fringes.
+    # Purely soft-bounded smooth-gradient faces (`edge_bnd < 0.28`, non-stroke) use uniform
+    # mean weighting and skip step-edge PSF sharpening so Gaussian blush/shading domes never overshoot.
     core1 = np.ones((h2, w2), dtype=bool)
     if h2 >= 3 and w2 >= 3:
         core1[1:, :] &= face_id[1:, :] == face_id[:-1, :]
@@ -67,9 +70,24 @@ def solve_inverse_psf_colors_2x(
         core1[:] = False
         core2 = core1
 
+    soft_face = np.zeros(n_faces, dtype=bool)
+    if bnd_2x is not None and bnd_2x.shape == (h2, w2):
+        edge_m = (~core1).ravel()
+        edge_cnt = np.bincount(fl[edge_m], minlength=n_faces).astype(np.float64)
+        edge_bsum = np.bincount(fl[edge_m], weights=bnd_2x.ravel()[edge_m].astype(np.float64), minlength=n_faces)
+        face_ebnd = edge_bsum / np.maximum(edge_cnt, 1.0)
+        if skel_2x is not None and skel_2x.shape == (h2, w2):
+            sk_cnt = np.bincount(fl, weights=skel_2x.astype(np.uint8).ravel(), minlength=n_faces)
+            is_sk = sk_cnt >= np.maximum(2.0, 0.05 * areas)
+        else:
+            is_sk = np.zeros(n_faces, dtype=bool)
+        soft_face = (areas >= 120.0) & (edge_cnt >= 16.0) & (face_ebnd < 0.28) & (~is_sk)
+
     w_pix = np.ones((h2, w2), dtype=np.float64)
     w_pix[core1] = 2.5
     w_pix[core2] = 4.0
+    if np.any(soft_face):
+        w_pix = np.where(soft_face[face_id], 1.0, w_pix)
     if skel_2x is not None and skel_2x.shape == (h2, w2):
         # First-Class thin stroke spine pixels anchor on crisp ridge crest (both dark & colored lines)
         w_pix = np.where(skel_2x, np.maximum(w_pix, 4.0), w_pix)
@@ -100,6 +118,7 @@ def solve_inverse_psf_colors_2x(
     sig = float(sigma_psf_2x)
     gam = float(gamma)
     eta = float(step_size)
+    has_soft = bool(np.any(soft_face))
 
     for _ in range(int(n_iters)):
         pred = c[face_id]
@@ -112,6 +131,8 @@ def solve_inverse_psf_colors_2x(
             grad[:, ch] = (np.bincount(fl, weights=adj_res[:, ch], minlength=n_faces) * inv_a).astype(np.float32)
         grad += gam * (c - c0)
         c = np.clip(c - eta * grad, lim_lo, lim_hi)
+        if has_soft:
+            c[soft_face] = c0[soft_face]
 
     return np.clip(np.rint(c), 0, 255).astype(np.uint8)
 
@@ -154,7 +175,7 @@ def _palette_hue_compatible(
         return True
     min_c = min(C1, C2)
     max_c = max(C1, C2)
-    if max(L1, L2) > 30.0:
+    if max(L1, L2) > 24.0:
         if (a1 * a2 < -9.0) or (b1 * b2 < -9.0):
             return False
         if min_c >= 5.0 and (a1 * a2 + b1 * b2) < -4.0:
@@ -162,8 +183,20 @@ def _palette_hue_compatible(
         if max_c >= 7.5 and min_c < 6.5 and min_c < (0.58 if strict else 0.54) * max_c:
             return False
         # Vivid vs muted guard: never collapse a vivid paint (e.g. bright iris green C~65) into a muted
-        # swatch of similar hue (collar sage C~43); CIEDE2000 compresses high-chroma gaps and hides this.
+        # swatch of similar hue (collar sage C~43), nor a dark crimson dress (`a* >= 13, a* > 1.35*b*`)
+        # into muted grey-plum hair bangs; CIEDE2000 & mesopic flare compress high-chroma gaps.
         if max_c >= 30.0 and min_c < float(vivid_chroma_ratio) * max_c and abs(L1 - L2) < 12.0:
+            return False
+        if (
+            max(L1, L2) <= 45.0
+            and max(maxrgb1, maxrgb2) > 48
+            and max(a1, a2) >= 13.0
+            and max(a1, a2) > 1.35 * max(b1, b2, 0.0)
+            and max_c >= 14.0
+            and (max_c - min_c) >= 4.0
+            and min_c < 0.74 * max_c
+            and abs(L1 - L2) < 12.0
+        ):
             return False
     if min_c >= 3.2:
         dh = abs(H1 - H2)
@@ -175,6 +208,18 @@ def _palette_hue_compatible(
             lim_h = 26.0 if strict else 31.0
         else:
             lim_h = 38.0 if strict else 44.0
+        # Warm skin / rosy-blush pastel guard: forbid collapsing a rosy-pink blush halo (higher a*, lower b*)
+        # into a dull yellow-tan skin shadow (lower a*, higher b*) across a >= 8.5 deg cross-axis hue shift.
+        if (
+            min(L1, L2) >= 65.0
+            and min_c >= 8.5
+            and a1 > 5.0
+            and a2 > 5.0
+            and b1 > 0.0
+            and b2 > 0.0
+            and (a1 - a2) * (b1 - b2) < -2.0
+        ):
+            lim_h = min(lim_h, 8.5)
         if dh > lim_h:
             return False
     return True
@@ -364,18 +409,27 @@ def consolidate_palette_jnd(
             # Thin-line swatches (`r_m <= 1.35`) never weaken palette consolidation on `ultra` ("细线应该保持最少颜色")
             p_rm = a_p / max(p_perim, 1.0)
             p_base = max(base_thr, 2.8) if (base_thr > 0.0 and p_rm <= 1.35) else base_thr
-            thr_walled_embed = p_base * (1.0 + 0.50 * (20.0 / (a1x + 20.0)))
-            thr_soft_flat = p_base * d_mult
-            thr_disc = p_base * (d_mult + sb * (aref / (a1x + aref)))
-            euclid2_max = (2.85 * thr_disc) * (2.85 * thr_disc)
-
-            r_p, g_p, b_p = rgbs_l[pid]
-            max_rgb_p = max(r_p, g_p, b_p)
+            # Area-aware simultaneous-contrast decay STRICTLY for large bright warm-skin / rosy-pastel
+            # surfaces (`pL >= 68.0`, `a* > 2.5`, `C <= 24.0`, `a1x >= 450 px^2`): keeps vivid cel art,
+            # neutral whites/ivories, dark outlines, eye frames, and hair 100% as lean as v3.3.0, while
+            # preventing large pale faces & rosy blushes from darkening into muddy body shadows elsewhere.
             pL = mlab_L[pid]
             pa_c = mlab_a[pid]
             pb_c = mlab_b[pid]
             pC = pal_C[pid]
             pH = pal_H[pid]
+            if pL >= 68.0 and pa_c > 2.5 and pC <= 24.0 and a1x >= 450.0:
+                d_eff = 0.74 + max(0.0, d_mult - 0.74) * (150.0 / (a1x + 150.0))
+                thr_soft_flat = p_base * min(1.30, max(0.85, d_eff))
+                thr_disc = p_base * (d_eff + sb * (aref / (a1x + aref)))
+            else:
+                thr_soft_flat = p_base * d_mult
+                thr_disc = p_base * (d_mult + sb * (aref / (a1x + aref)))
+            thr_walled_embed = p_base * (1.0 + 0.50 * (20.0 / (a1x + 20.0)))
+            euclid2_max = (2.85 * thr_disc) * (2.85 * thr_disc)
+
+            r_p, g_p, b_p = rgbs_l[pid]
+            max_rgb_p = max(r_p, g_p, b_p)
             pw_map = pair_w[pid]
             pb_map = pair_bnd[pid]
             ix = _floor(pL * inv_cell)
@@ -473,7 +527,15 @@ def consolidate_palette_jnd(
             rare_max_a = 360
             candidates = [
                 c for c in range(n_cl_raw)
-                if cl_area[c] <= sec_max_a or (cl_reg_cnt[c] <= 2 and cl_area[c] <= rare_max_a)
+                if (
+                    cl_area[c]
+                    <= (
+                        min(1800, sec_max_a)
+                        if (cl_seed_L[c] >= 68.0 and cl_seed_a[c] > 2.5 and cl_seed_C[c] <= 24.0)
+                        else sec_max_a
+                    )
+                )
+                or (cl_reg_cnt[c] <= 2 and cl_area[c] <= rare_max_a)
             ]
             if candidates:
                 candidates.sort(key=lambda c: (cl_area[c], cl_reg_cnt[c]))
@@ -496,7 +558,8 @@ def consolidate_palette_jnd(
                     elif is_rare:
                         lim_disc = min(12.0, 4.0 * rc_base)
                     else:
-                        lim_disc = min(9.2, 2.80 * rc_base)
+                        is_bright_skin = cl_seed_L[rc] >= 68.0 and cl_seed_a[rc] > 2.5 and cl_seed_C[rc] <= 24.0
+                        lim_disc = min(6.5, 2.25 * rc_base) if is_bright_skin else min(9.2, 2.80 * rc_base)
                     lim_walled = min(3.9, 1.30 * rc_base)
 
                     best_anc = -1
@@ -735,3 +798,265 @@ def consolidate_palette_jnd(
     reg_pal = np.zeros(n_reg, dtype=np.int32)
     reg_pal[reg_2x.ravel()] = pal_grid.ravel()
     return reg_2x, reg_pal, pal_rgbs, pal_labs
+
+
+def calibrate_soft_gradient_domes_2x(
+    reg_2x: np.ndarray,
+    reg_pal: np.ndarray,
+    pal_hexes: list[str],
+    sr_obs_2x: np.ndarray,
+    bnd_2x: np.ndarray | None,
+    *,
+    skel_2x: np.ndarray | None = None,
+    y_flare: float = 0.025,
+) -> tuple[np.ndarray, np.ndarray, list[str]]:
+    """Perceptual mid/low-value tone calibration for soft-bounded airbrush domes (e.g. cheek blush).
+
+    In Flat-Solid SVG, filling a smooth Gaussian airbrush dome (`core -> outer halo -> bright base`)
+    with its central peak color creates a harsh hard-edged stamp due to Mach-band contrast and 2x-3x
+    higher integrated chroma vs a continuous falloff. For genuine pure soft-boundary domes (`bnd < 0.28`,
+    bright base `L* >= 78`, compact leaf core with monotonic chroma rise & lightness drop):
+      - Center core (`c`) samples the gradient zone's balanced **mid-value** (`p45..p60` of `c U h`).
+      - 2nd outer halo (`h`) samples the gradient zone's gentle **low-end value** (`p10..p25` of `c U h`).
+      - Standalone 1-layer soft domes (`c -> b`) damp gently toward the mid-low end (`p25..p45` of `c`).
+    Symmetric domes (e.g. left & right cheeks) automatically reuse one shared palette swatch (`dE <= 1.8`).
+    """
+    if reg_2x.size == 0 or len(pal_hexes) < 3 or bnd_2x is None or bnd_2x.shape != reg_2x.shape:
+        return reg_2x, reg_pal, pal_hexes
+    n_reg = int(reg_2x.max()) + 1
+    if n_reg < 3:
+        return reg_2x, reg_pal, pal_hexes
+
+    fl = reg_2x.ravel()
+    areas = np.bincount(fl, minlength=n_reg).astype(np.int64)
+    perim = np.zeros(n_reg, dtype=np.int64)
+    perim += np.bincount(reg_2x[0, :], minlength=n_reg)
+    perim += np.bincount(reg_2x[-1, :], minlength=n_reg)
+    perim += np.bincount(reg_2x[:, 0], minlength=n_reg)
+    perim += np.bincount(reg_2x[:, -1], minlength=n_reg)
+
+    dh = reg_2x[:-1, :] != reg_2x[1:, :]
+    dv = reg_2x[:, :-1] != reg_2x[:, 1:]
+    ra = np.concatenate([reg_2x[:-1, :][dh], reg_2x[:, :-1][dv]]).astype(np.int64)
+    rb = np.concatenate([reg_2x[1:, :][dh], reg_2x[:, 1:][dv]]).astype(np.int64)
+    if len(ra) == 0:
+        return reg_2x, reg_pal, pal_hexes
+
+    perim += np.bincount(ra, minlength=n_reg)
+    perim += np.bincount(rb, minlength=n_reg)
+    bh = np.maximum(bnd_2x[:-1, :][dh], bnd_2x[1:, :][dh])
+    bv = np.maximum(bnd_2x[:, :-1][dv], bnd_2x[:, 1:][dv])
+    sb = np.concatenate([bh, bv]).astype(np.float64)
+
+    lo = np.minimum(ra, rb)
+    hi = np.maximum(ra, rb)
+    keys = (lo << 32) | hi
+    uk, inv_e, cnt = np.unique(keys, return_inverse=True, return_counts=True)
+    bsum = np.bincount(inv_e, weights=sb, minlength=len(uk))
+    ua = (uk >> 32).astype(np.int32)
+    ub = (uk & 0xFFFFFFFF).astype(np.int32)
+
+    adj: list[list[tuple[int, int, float]]] = [[] for _ in range(n_reg)]
+    soft_perim = np.zeros(n_reg, dtype=np.float64)
+    for u, v, w_uv, bs_v in zip(ua.tolist(), ub.tolist(), cnt.tolist(), bsum.tolist()):
+        mb = float(bs_v) / max(float(w_uv), 1.0)
+        adj[u].append((v, w_uv, mb))
+        adj[v].append((u, w_uv, mb))
+        if mb < 0.28:
+            soft_perim[u] += w_uv
+            soft_perim[v] += w_uv
+
+    pal_rgbs = np.array(
+        [[int(hx[1:3], 16), int(hx[3:5], 16), int(hx[5:7], 16)] for hx in pal_hexes],
+        dtype=np.float64,
+    )
+    obs_f = sr_obs_2x.reshape(-1, 3).astype(np.float64)
+    inv_a = 1.0 / np.maximum(areas.astype(np.float64), 1.0)
+    obs_mean = np.stack(
+        [np.bincount(fl, weights=obs_f[:, k], minlength=n_reg) * inv_a for k in range(3)],
+        axis=1,
+    )
+    obs_lab = rgb_to_mesopic_cielab(obs_mean, y_flare=float(y_flare)).astype(np.float64)
+    obs_C = np.hypot(obs_lab[:, 1], obs_lab[:, 2])
+    pal_lab = rgb_to_mesopic_cielab(pal_rgbs, y_flare=float(y_flare)).astype(np.float64)
+    pal_C = np.hypot(pal_lab[:, 1], pal_lab[:, 2])
+
+    if skel_2x is not None and skel_2x.shape == reg_2x.shape:
+        sk_frac = np.bincount(fl, weights=skel_2x.astype(np.uint8).ravel(), minlength=n_reg) * inv_a
+    else:
+        sk_frac = np.zeros(n_reg, dtype=np.float64)
+
+    def _sample_soft_band(
+        px_zone: np.ndarray,
+        rgb_base: np.ndarray,
+        rgb_peak: np.ndarray,
+        p_lo: float,
+        p_hi: float,
+        fallback_alpha: float,
+        max_proj: float,
+    ) -> np.ndarray:
+        dv_dir = rgb_peak - rgb_base
+        span = float(np.linalg.norm(dv_dir))
+        if span < 1.5 or len(px_zone) < 8:
+            return rgb_base + fallback_alpha * dv_dir
+        u_dir = dv_dir / span
+        diff = px_zone - rgb_base[None, :]
+        proj = diff @ u_dir
+        perp = np.linalg.norm(diff - proj[:, None] * u_dir[None, :], axis=1)
+        inlier = (perp <= 10.0) & (proj >= -2.0)
+        if int(inlier.sum()) < max(8, len(px_zone) // 5):
+            inlier = proj >= -2.0
+        p_in = proj[inlier]
+        if len(p_in) < 8:
+            return rgb_base + fallback_alpha * dv_dir
+        q_lo, q_hi = np.percentile(p_in, [p_lo, p_hi])
+        sel = inlier & (proj >= q_lo) & (proj <= q_hi)
+        if not np.any(sel):
+            t_val = min(max_proj, float(np.clip(0.5 * (q_lo + q_hi), 0.12 * span, max_proj)))
+            return rgb_base + t_val * u_dir
+        cand = px_zone[sel].mean(axis=0)
+        t_cand = float(np.dot(cand - rgb_base, u_dir))
+        if t_cand <= 0.08 * span or t_cand >= max_proj:
+            t_clamp = float(np.clip(t_cand, 0.12 * span, max_proj))
+            return rgb_base + t_clamp * u_dir
+        return cand
+
+    new_reg_rgb: dict[int, np.ndarray] = {}
+    claimed: set[int] = set()
+
+    # Pass 1: 2-layer soft-airbrush domes (`c -> h -> b`), sorted smallest-core-first so true leaf peaks win
+    for c in np.argsort(areas).tolist():
+        if c in claimed:
+            continue
+        ac = int(areas[c])
+        if ac < 120 or ac > 18000 or sk_frac[c] >= 0.05:
+            continue
+        pc = float(max(int(perim[c]), 1))
+        rm_c = ac / pc
+        circ_inv_c = (pc * pc) / max(12.56637 * float(ac), 1.0)
+        if rm_c < 2.2 or circ_inv_c > 4.5 or soft_perim[c] < 0.45 * pc:
+            continue
+        soft_nbs_c = [(nb, w, mb) for nb, w, mb in adj[c] if mb < 0.28]
+        if not soft_nbs_c:
+            continue
+        # Ensure `c` is a true local leaf peak (no deeper/darker soft child inside `c`)
+        Lc, ac_v, bc_v = obs_lab[c]
+        Cc = float(obs_C[c])
+        if any(obs_lab[nb, 0] < Lc - 2.0 and obs_C[nb] > Cc + 1.0 for nb, _, _ in soft_nbs_c):
+            continue
+
+        h, w_ch, _ = max(soft_nbs_c, key=lambda x: x[1])
+        if h in claimed or w_ch < 0.50 * soft_perim[c]:
+            continue
+        ah = int(areas[h])
+        if ah < int(1.15 * ac) or ah > 45000 or sk_frac[h] >= 0.05:
+            continue
+        if soft_perim[h] < 0.40 * float(max(int(perim[h]), 1)):
+            continue
+
+        soft_nbs_h = [(nb, w, mb) for nb, w, mb in adj[h] if mb < 0.28 and nb != c]
+        if not soft_nbs_h:
+            continue
+        b, w_hb, _ = max(soft_nbs_h, key=lambda x: x[1])
+        if w_hb < 0.35 * max(soft_perim[h] - w_ch, 1.0) or int(areas[b]) <= ah:
+            continue
+
+        pb_id = int(reg_pal[b])
+        rgb_b = pal_rgbs[pb_id]
+        rgb_h = obs_mean[h]
+        rgb_c = obs_mean[c]
+        Lb, ab, bb = pal_lab[pb_id]
+        Cb = float(pal_C[pb_id])
+        # Strictly bright pale skin / light pastel base (`L* >= 78`), darker & more saturated airbrush dome
+        if Lb < 78.0 or not (Cc > Cb + 2.5 and Lc < Lb - 1.0):
+            continue
+        v_ch = rgb_c - rgb_h
+        v_hb = rgb_h - rgb_b
+        n1 = float(np.linalg.norm(v_ch))
+        n2 = float(np.linalg.norm(v_hb))
+        if n1 < 2.0 or n2 < 2.0 or float(np.dot(v_ch, v_hb)) / (n1 * n2) < 0.65:
+            continue
+        if ciede2000_scalar(Lc, ac_v, bc_v, Lb, ab, bb) > 24.0:
+            continue
+
+        px_dome = sr_obs_2x[(reg_2x == c) | (reg_2x == h)].astype(np.float64)
+        span_cb = float(np.linalg.norm(rgb_c - rgb_b))
+        t_obs_h = float(np.dot(rgb_h - rgb_b, (rgb_c - rgb_b) / max(span_cb, 1e-6)))
+        col_h = _sample_soft_band(px_dome, rgb_b, rgb_c, 10.0, 25.0, 0.28, max_proj=min(0.85 * t_obs_h, 0.42 * span_cb))
+        col_c = _sample_soft_band(px_dome, rgb_b, rgb_c, 45.0, 60.0, 0.58, max_proj=0.78 * span_cb)
+        new_reg_rgb[h] = np.clip(np.rint(col_h), 0, 255).astype(np.uint8)
+        new_reg_rgb[c] = np.clip(np.rint(col_c), 0, 255).astype(np.uint8)
+        claimed.add(c)
+        claimed.add(h)
+
+    # Pass 2: Standalone 1-layer soft-airbrush domes (`c -> b`) on bright skin/pastel bases
+    for c in range(n_reg):
+        if c in claimed:
+            continue
+        ac = int(areas[c])
+        if ac < 120 or ac > 12000 or sk_frac[c] >= 0.05:
+            continue
+        pc = float(max(int(perim[c]), 1))
+        rm_c = ac / pc
+        circ_inv_c = (pc * pc) / max(12.56637 * float(ac), 1.0)
+        if rm_c < 2.2 or circ_inv_c > 4.5 or soft_perim[c] < 0.55 * pc:
+            continue
+        soft_nbs_c = [(nb, w, mb) for nb, w, mb in adj[c] if mb < 0.28]
+        if not soft_nbs_c:
+            continue
+        b, w_cb, _ = max(soft_nbs_c, key=lambda x: x[1])
+        if w_cb < 0.60 * soft_perim[c] or int(areas[b]) < int(2.0 * ac):
+            continue
+        pb_id = int(reg_pal[b])
+        rgb_b = pal_rgbs[pb_id]
+        rgb_c = obs_mean[c]
+        Lb, ab, bb = pal_lab[pb_id]
+        Cb = float(pal_C[pb_id])
+        Lc, ac_v, bc_v = obs_lab[c]
+        Cc = float(obs_C[c])
+        if Lb < 78.0 or not (Cc > Cb + 3.0 and Lc < Lb - 1.5):
+            continue
+        if ciede2000_scalar(Lc, ac_v, bc_v, Lb, ab, bb) > 20.0:
+            continue
+        px_c = sr_obs_2x[reg_2x == c].astype(np.float64)
+        span_cb = float(np.linalg.norm(rgb_c - rgb_b))
+        col_c = _sample_soft_band(px_c, rgb_b, rgb_c, 25.0, 45.0, 0.55, max_proj=0.82 * span_cb)
+        new_reg_rgb[c] = np.clip(np.rint(col_c), 0, 255).astype(np.uint8)
+        claimed.add(c)
+
+    if not new_reg_rgb:
+        return reg_2x, reg_pal, pal_hexes
+
+    out_pal = reg_pal.copy()
+    out_hex = list(pal_hexes)
+    out_labs = [pal_lab[i] for i in range(len(pal_hexes))]
+    for rid, rgb_u8 in new_reg_rgb.items():
+        lab_u = rgb_to_mesopic_cielab(rgb_u8[None, :], y_flare=float(y_flare)).astype(np.float64)[0]
+        # Share existing palette entry if perceptually indistinguishable (keeps symmetric cheeks unified)
+        nb_pals = {int(out_pal[nb]) for nb, _, _ in adj[rid]}
+        best_p, best_d = -1, 1.8
+        for pid, pl in enumerate(out_labs):
+            if pid in nb_pals:
+                continue
+            d = ciede2000_scalar(*lab_u, *pl)
+            if d < best_d:
+                best_d = d
+                best_p = pid
+        if best_p >= 0:
+            out_pal[rid] = best_p
+        else:
+            out_pal[rid] = len(out_hex)
+            out_hex.append(f"#{int(rgb_u8[0]):02x}{int(rgb_u8[1]):02x}{int(rgb_u8[2]):02x}")
+            out_labs.append(lab_u)
+
+    # Compact any palette entries orphaned when all their regions moved to calibrated swatches
+    used_p = np.unique(out_pal)
+    if len(used_p) < len(out_hex):
+        remap = np.full(len(out_hex), -1, dtype=np.int32)
+        comp_hex: list[str] = []
+        for ni, op in enumerate(used_p.tolist()):
+            remap[op] = ni
+            comp_hex.append(out_hex[op])
+        out_pal = remap[out_pal].astype(np.int32)
+        out_hex = comp_hex
+    return reg_2x, out_pal, out_hex

@@ -36,7 +36,12 @@ from .line_boundary_v5 import infer_v5_field_onnx
 from .planar_graph import extract_subpixel_planar_graph
 from .preprocess import assess_patina_level, restore_structure_guided_2x
 from .primitive_fit import _fmt, fit_shared_chain, primitives_to_svg_d, reverse_primitives
-from .svg_gradient import build_svg_defs_and_fill_attr, fit_region_svg_fills, merge_gradient_regions_2x
+from .svg_gradient import (
+    build_svg_defs_and_fill_attr,
+    build_svg_overlay_defs_and_els,
+    fit_region_svg_fills,
+    merge_gradient_regions_2x,
+)
 
 DEFAULT_V5_ONNX = Path(__file__).resolve().parents[1] / "weights" / "line_boundary_v5.onnx"
 DEFAULT_V5_STAGE2_ONNX = Path(__file__).resolve().parents[1] / "weights" / "line_refiner_v5_stage2.onnx"
@@ -47,7 +52,7 @@ COLOR_TIERS: dict[str, dict[str, object]] = {
     "low": {
         "label": "低",
         "max_grad_steps": 3,
-        "max_stops": 3,
+        "max_stops": 5,
         "desc": "单区渐变最多 3 阶 · 赛璐璐硬分层 / 3D 打印精简友好",
         "target_colors": 56,
         "min_pal_dist": 0.026,
@@ -56,13 +61,13 @@ COLOR_TIERS: dict[str, dict[str, object]] = {
         "pal_merge_jnd": 4.0,
         "a_ricco": 20.0,
         "csf_small_gain": 9.0,
-        "max_grad_rmse": 8.0,
+        "max_grad_rmse": 8.5,
         "tol": 0.36,
     },
     "medium": {
         "label": "中",
         "max_grad_steps": 5,
-        "max_stops": 5,
+        "max_stops": 7,
         "desc": "单区渐变最多 5 阶 · 柔和均衡动漫分层与轻巧体积",
         "target_colors": 88,
         "min_pal_dist": 0.020,
@@ -77,7 +82,7 @@ COLOR_TIERS: dict[str, dict[str, object]] = {
     "high": {
         "label": "高",
         "max_grad_steps": 8,
-        "max_stops": 7,
+        "max_stops": 9,
         "desc": "单区渐变最多 8 阶 · 细腻腮红/肌肤光影（当前默认基准）",
         "target_colors": 128,
         "min_pal_dist": 0.015,
@@ -92,7 +97,7 @@ COLOR_TIERS: dict[str, dict[str, object]] = {
     "ultra": {
         "label": "极致",
         "max_grad_steps": 14,
-        "max_stops": 12,
+        "max_stops": 13,
         "desc": "单区渐变最多 14 阶 · 局部 PCA 微阶细分，近乎无断层",
         "target_colors": 224,
         "min_pal_dist": 0.008,
@@ -416,8 +421,11 @@ def vectorize_image_subpixel(
     eff_border_col = normalize_hex_color(outer_border_color, default="#ffffff") if eff_border_w > 0.0 else ""
     sentinel_hex = "#ffffff"
     applied_border_w = 0.0
+    border_mask_2x: np.ndarray | None = None
+    border_rgb_u8: tuple[int, int, int] | None = None
     if trans_2x is not None and bool(np.any(trans_2x)) and eff_border_w > 0.0:
         _prog(0.56, f"生成 {eff_border_w:g}px 等距有色外描边 ({eff_border_col})...")
+        prev_trans_2x = trans_2x
         reg_2x, reg_pal, pal_hexes, trans_2x, sr_2x, v4.boundary = add_colored_outer_border_2x(
             reg_2x,
             reg_pal,
@@ -430,6 +438,10 @@ def vectorize_image_subpixel(
         )
         applied_border_w = eff_border_w
         br_u, bg_u, bb_u = hex_to_rgb_u8(eff_border_col)
+        border_rgb_u8 = (br_u, bg_u, bb_u)
+        bm_cand = prev_trans_2x & (~trans_2x)
+        if bool(np.any(bm_cand)):
+            border_mask_2x = bm_cand
         sentinel_hex = "#1c1c1c" if (0.299 * br_u + 0.587 * bg_u + 0.114 * bb_u) >= 128.0 else "#e4e4e4"
 
     # Isolate transparent exterior/holes cleanly before gradient merging & planar graph extraction
@@ -450,6 +462,13 @@ def vectorize_image_subpixel(
                 new_reg_pal[new_id] = int(reg_pal[old_id])
         reg_pal = new_reg_pal
 
+    border_rids: set[int] = set()
+    if border_mask_2x is not None:
+        n_cur_b = int(reg_2x.max()) + 1
+        tot_b = np.bincount(reg_2x.ravel(), minlength=n_cur_b)
+        hit_b = np.bincount(reg_2x[border_mask_2x].ravel(), minlength=n_cur_b)
+        border_rids = {int(r) for r in range(n_cur_b) if tot_b[r] > 0 and hit_b[r] > 0.5 * tot_b[r]}
+
     pal_rgbs = np.array(
         [[int(hx[1:3], 16), int(hx[3:5], 16), int(hx[5:7], 16)] for hx in pal_hexes],
         dtype=np.uint8,
@@ -457,21 +476,57 @@ def vectorize_image_subpixel(
     pal_gray = (0.299 * pal_rgbs[:, 0] + 0.587 * pal_rgbs[:, 1] + 0.114 * pal_rgbs[:, 2]).astype(np.float32) / 255.0
     pal_plab = srgb_to_toe_oklab(pal_rgbs)
 
-    # 3b. Optional True SVG Gradient Mode
+    # 3b. True SVG Gradient Mode (`<linearGradient>` + circular / off-center focal / elliptical `<radialGradient>`)
+    # Uses continuous V5-restored `sr_2x` (never stale/stepped colors) while locking `trans_rids`, `border_rids` & V5 strokes!
     radial_hints: set[int] = set()
+    sr_grad_2x: np.ndarray = sr_clean_2x
+    bnd_grad_2x: np.ndarray | None = None
     if gmode == "svg_gradient":
-        _prog(0.60, "合并软渐变域并拟合线性/椭圆径向渐变...")
+        _prog(0.60, "合并平滑渐变域并拟合真 SVG 线性 / 径向渐变...")
         bnd_2x = cv2.resize(v4.boundary.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
         if trans_2x is not None:
             bnd_2x = np.where(trans_2x, 1.0, bnd_2x)
-        reg_2x, reg_pal, radial_hints = merge_gradient_regions_2x(
-            reg_2x, reg_pal, pal_plab, sr_clean_2x, bnd_2x, max_grad_rmse=eff_grad_rmse,
+        if border_mask_2x is not None:
+            bnd_2x = np.where(border_mask_2x, 1.0, bnd_2x)
+        bnd_grad_2x = bnd_2x
+        # Sample True SVG gradients directly from the un-shocked original continuous RGB (never shock-flattened
+        # cel plateaus!) with only gentle bilateral denoising on heavy-patina JPEGs so oil brushwork, silk sheen,
+        # and subtle matte armor shading stay 100% rich and faithful.
+        orig_2x = cv2.resize(rgb, (w2, h2), interpolation=cv2.INTER_CUBIC)
+        if float(prep.patina_score) >= 0.45:
+            sr_grad_2x = cv2.bilateralFilter(orig_2x, 5, 11.0, 2.5)
+        else:
+            sr_grad_2x = orig_2x
+        if border_mask_2x is not None and border_rgb_u8 is not None:
+            sr_grad_2x = sr_grad_2x.copy()
+            sr_grad_2x[border_mask_2x] = border_rgb_u8
+        lc_1x = getattr(v4, "line_center", None)
+        lc_grad_2x = (
+            cv2.resize(lc_1x.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
+            if lc_1x is not None
+            else None
         )
+        skel_grad_2x = (lc_grad_2x >= 0.45) if lc_grad_2x is not None else None
+        reg_2x, reg_pal, radial_hints = merge_gradient_regions_2x(
+            reg_2x,
+            reg_pal,
+            pal_plab,
+            sr_grad_2x,
+            bnd_2x,
+            max_grad_rmse=eff_grad_rmse,
+            locked_rids=trans_rids | border_rids,
+            skel_2x=skel_grad_2x,
+            lc_2x=lc_grad_2x,
+            max_stops=eff_max_stops,
+        )
+        n_cur = int(reg_2x.max()) + 1
+        tot_cnt = np.bincount(reg_2x.ravel(), minlength=n_cur)
         if trans_2x is not None:
-            n_cur = int(reg_2x.max()) + 1
-            tot_cnt = np.bincount(reg_2x.ravel(), minlength=n_cur)
             t_cnt = np.bincount(reg_2x[trans_2x].ravel(), minlength=n_cur)
             trans_rids = {int(r) for r in range(n_cur) if tot_cnt[r] > 0 and t_cnt[r] > 0.5 * tot_cnt[r]}
+        if border_mask_2x is not None:
+            b_cnt = np.bincount(reg_2x[border_mask_2x].ravel(), minlength=n_cur)
+            border_rids = {int(r) for r in range(n_cur) if tot_cnt[r] > 0 and b_cnt[r] > 0.5 * tot_cnt[r]}
 
     reg_gray = pal_gray[reg_pal]
     reg_plab = pal_plab[reg_pal]
@@ -481,15 +536,18 @@ def vectorize_image_subpixel(
         # samples local boundary luminosity instead of a stale single-band palette average.
         n_cur = int(reg_2x.max()) + 1
         g_sr = (
-            0.299 * sr_clean_2x[:, :, 0].astype(np.float64)
-            + 0.587 * sr_clean_2x[:, :, 1].astype(np.float64)
-            + 0.114 * sr_clean_2x[:, :, 2].astype(np.float64)
+            0.299 * sr_grad_2x[:, :, 0].astype(np.float64)
+            + 0.587 * sr_grad_2x[:, :, 1].astype(np.float64)
+            + 0.114 * sr_grad_2x[:, :, 2].astype(np.float64)
         ) / 255.0
         fl_g = reg_2x.ravel()
         cnt_g = np.maximum(np.bincount(fl_g, minlength=n_cur).astype(np.float64), 1.0)
         mu_g = np.bincount(fl_g, weights=g_sr.ravel(), minlength=n_cur) / cnt_g
         var_g = np.maximum(0.0, np.bincount(fl_g, weights=(g_sr.ravel() ** 2), minlength=n_cur) / cnt_g - mu_g * mu_g)
         reg_gray = np.where(np.sqrt(var_g) >= 0.035, -1.0, mu_g).astype(np.float32)
+        for br_id in border_rids:
+            if 0 <= br_id < n_cur:
+                reg_gray[br_id] = pal_gray[reg_pal[br_id]]
 
     # 4. Exact Topological Planar Shared-Boundary Graph + Subpixel Iso-Contour & T-Junction Relaxation
     _prog(0.70, "构建亚像素共享边界平面拓扑图与 T 结点平滑...")
@@ -504,8 +562,18 @@ def vectorize_image_subpixel(
     fill_specs = None
     if gmode == "svg_gradient":
         fill_specs = fit_region_svg_fills(
-            reg_2x, reg_pal, pal_hexes, sr_clean_2x,
-            radial_hints=radial_hints, min_grad_area_2x=160, max_stops=eff_max_stops,
+            reg_2x,
+            reg_pal,
+            pal_hexes,
+            sr_grad_2x,
+            bnd_2x=bnd_grad_2x,
+            radial_hints=radial_hints,
+            locked_rids=trans_rids,
+            exact_solid_rids=border_rids,
+            skel_2x=skel_grad_2x,
+            min_grad_area_2x=100,
+            max_stops=eff_max_stops,
+            max_grad_rmse=eff_grad_rmse,
         )
 
     # 5. Fit EVERY Shared Chain ONCE with Multi-Primitive (`L`, `A`, `Q`, `C`) + exact analytical reverse
@@ -545,7 +613,7 @@ def vectorize_image_subpixel(
     reg_order = np.argsort(-reg_areas).tolist()
 
     defs_lines: list[str] = []
-    region_paths: list[tuple[str, str]] = []
+    region_paths: list[tuple[str, str, list[str]]] = []
     used_colors: set[str] = set()
     n_lin_g = 0
     n_rad_g = 0
@@ -577,21 +645,26 @@ def vectorize_image_subpixel(
             seg_strs.append("Z")
             subpaths.append("".join(seg_strs))
         if subpaths:
+            d_joined = " ".join(subpaths)
+            overlay_els: list[str] = []
             if fill_specs is not None:
                 sp = fill_specs[rid]
                 fill_attr = build_svg_defs_and_fill_attr(rid, sp, defs_lines)
                 if sp.kind == "linear" and fill_attr.startswith("url("):
                     n_lin_g += 1
                     used_colors.add(sp.solid_hex.lower())
-                elif sp.kind in ("radial", "radial_ellip") and fill_attr.startswith("url("):
+                elif sp.kind in ("radial", "radial_focal", "radial_ellip") and fill_attr.startswith("url("):
                     n_rad_g += 1
                     used_colors.add(sp.solid_hex.lower())
                 else:
                     used_colors.add(fill_attr.lower())
+                if sp.overlays:
+                    overlay_els = build_svg_overlay_defs_and_els(rid, d_joined, sp.overlays, defs_lines)
+                    n_rad_g += len(sp.overlays)
             else:
                 fill_attr = pal_hexes[int(reg_pal[rid])]
                 used_colors.add(fill_attr.lower())
-            region_paths.append((fill_attr, " ".join(subpaths)))
+            region_paths.append((fill_attr, d_joined, overlay_els))
 
     # 7. Serialize Clean SVG
     #    - `lumina` profile: zero `<g>` wrappers & zero `<defs>`, strictly top-level `<path>` elements so
@@ -610,13 +683,13 @@ def vectorize_image_subpixel(
             # Exact byte layout for Lumina's `_is_common_generated_gap_filler_path_tag` (`stroke-width="2"`, 16 quotes);
             # keep thin stroke on RGBA transparent exteriors so transparent margins never halo.
             sw_s = _fmt(min(gfw, 1.0)) if has_trans else "2"
-            for fill_attr, d_str in reversed(region_paths):
+            for fill_attr, d_str, _ in reversed(region_paths):
                 svg_lines.append(
                     f'<path class="qq3d-gap-filler" d="{d_str}" fill="none" stroke="{fill_attr}" '
                     f'stroke-width="{sw_s}" stroke-linejoin="round" stroke-linecap="round" '
                     f'vector-effect="non-scaling-stroke"/>'
                 )
-        for fill_attr, d_str in region_paths:
+        for fill_attr, d_str, _ in region_paths:
             svg_lines.append(f'<path fill="{fill_attr}" fill-rule="evenodd" stroke="none" d="{d_str}"/>')
     else:
         if defs_lines:
@@ -624,9 +697,9 @@ def vectorize_image_subpixel(
             svg_lines.extend(defs_lines)
             svg_lines.append("  </defs>")
         if gfw > 0.0:
-            sw_s = _fmt(gfw)
+            sw_s = _fmt(min(gfw, 1.0)) if has_trans else _fmt(gfw)
             svg_lines.append('  <g id="gap-filler" class="qq3d-gap-filler">')
-            for fill_attr, d_str in reversed(region_paths):
+            for fill_attr, d_str, _ in reversed(region_paths):
                 svg_lines.append(
                     f'    <path class="qq3d-gap-filler" d="{d_str}" fill="none" stroke="{fill_attr}" '
                     f'stroke-width="{sw_s}" stroke-linejoin="round" stroke-linecap="round" '
@@ -634,8 +707,10 @@ def vectorize_image_subpixel(
                 )
             svg_lines.append("  </g>")
         svg_lines.append('  <g id="planar-fills" stroke="none">')
-        for fill_attr, d_str in region_paths:
+        for fill_attr, d_str, overlay_els in region_paths:
             svg_lines.append(f'    <path fill="{fill_attr}" fill-rule="evenodd" stroke="none" d="{d_str}"/>')
+            if overlay_els:
+                svg_lines.extend(overlay_els)
         svg_lines.append("  </g>")
     svg_lines.append("</svg>")
     svg_text = "\n".join(svg_lines)

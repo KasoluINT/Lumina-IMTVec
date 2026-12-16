@@ -264,30 +264,49 @@ def _fit_smooth_segment(pts: np.ndarray, tol: float, depth: int = 0) -> list[Pri
         return [("L", float(pts[1, 0]), float(pts[1, 1]))]
 
     chord_len = float(math.hypot(pts[-1, 0] - pts[0, 0], pts[-1, 1] - pts[0, 1]))
-    # Scale-aware straightness tolerance at ALL depths: long/medium straight edges fit cleanly as `L`
-    # instead of being forced into unnecessary `A`/`Q`/`C` curves, while genuinely curved circle sub-arcs
-    # (high sagitta/chord ratio) still bypass `L` and fit compact `A`/`Q`/`C` curves.
+    # Scale-aware straightness tolerance at ALL depths: short/medium/long straight mechanical edges fit cleanly as `L`
+    # instead of being forced into unnecessary `A`/`Q`/`C` curves, while genuinely curved circle/anime arcs
+    # (significant unidirectional sagitta) still bypass `L` and fit compact `A`/`Q`/`C` curves.
     if depth == 0:
-        line_tol = min(tol, max(0.14, 0.045 * chord_len))
+        line_tol = min(tol, max(0.24, 0.055 * chord_len))
     else:
-        line_tol = min(tol, max(0.11, 0.035 * chord_len))
+        line_tol = min(tol, max(0.16, 0.040 * chord_len))
 
     ok_l, me_l, wi_l = _try_fit_line(pts, line_tol)
     if ok_l:
         return [("L", float(pts[-1, 0]), float(pts[-1, 1]))]
 
-    # Sharp 2-leg piecewise-linear corner (`L + L`) check BEFORE higher-order curves:
-    # if splitting at the worst line deviation yields TWO dead-straight legs (`<= 0.42 * tol`) meeting at
-    # a crisp turn (`>= 37 deg`), emit two crisp `L` segments instead of rounding the corner with `A`/`Q`/`C`.
-    if n >= 7 and 2 <= wi_l <= n - 3:
+    # Signed-curvature straight-line detector for long mechanical edges (e.g. V-fin blades, armor panel seams):
+    # distinguishes zero-net-arch S-wobble (`|mean(s)| <= 0.58 * rms(s)`) or ultra-flat edges (`<= 0.85 deg` sagitta)
+    # from true unidirectional curves/arcs (where all interior points arch to one side with `|mean(s)| / rms(s) ~ 0.9`).
+    if n >= 6 and chord_len >= 10.0:
+        dx_c = float(pts[-1, 0] - pts[0, 0])
+        dy_c = float(pts[-1, 1] - pts[0, 1])
+        s_dev = ((pts[1:-1, 0] - pts[0, 0]) * dy_c - (pts[1:-1, 1] - pts[0, 1]) * dx_c) / chord_len
+        max_s = float(np.max(np.abs(s_dev)))
+        rms_s = float(math.sqrt(float(np.mean(s_dev * s_dev))))
+        abs_mean_s = abs(float(np.mean(s_dev)))
+        is_osc_straight = (
+            rms_s <= max(0.36, 1.15 * tol)
+            and max_s <= min(1.35, 0.022 * chord_len)
+            and abs_mean_s <= 0.58 * rms_s
+        )
+        is_flat_straight = rms_s <= 0.28 and max_s <= min(0.75, 0.015 * chord_len)
+        if is_osc_straight or is_flat_straight:
+            return [("L", float(pts[-1, 0]), float(pts[-1, 1]))]
+
+    # Sharp 2-leg piecewise-linear mechanical corner/bevel (`L + L`) check BEFORE higher-order curves:
+    # if splitting at the worst line deviation yields TWO crisp straight legs (`<= 0.78 * tol`) meeting at
+    # a mechanical turn (`>= 31 deg`), emit two crisp `L` segments instead of rounding the corner with `A`/`Q`/`C`.
+    if n >= 6 and 2 <= wi_l <= n - 3:
         v1 = pts[wi_l] - pts[0]
         v2 = pts[-1] - pts[wi_l]
         l1 = float(math.hypot(v1[0], v1[1]))
         l2 = float(math.hypot(v2[0], v2[1]))
         if l1 >= 1.5 and l2 >= 1.5:
             cos_t = float(v1[0] * v2[0] + v1[1] * v2[1]) / (l1 * l2)
-            if cos_t <= 0.80:
-                sub_lt = 0.42 * tol
+            if cos_t <= 0.85:
+                sub_lt = 0.78 * tol
                 ok_1, _, _ = _try_fit_line(pts[: wi_l + 1], sub_lt)
                 if ok_1:
                     ok_2, _, _ = _try_fit_line(pts[wi_l:], sub_lt)

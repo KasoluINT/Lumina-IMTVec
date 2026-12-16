@@ -1042,8 +1042,8 @@ void fit_smooth_seg(const Vec2* pts, int n, double tol, int depth, std::vector<P
     }
     double chord_len = std::hypot(pts[n - 1].x - pts[0].x, pts[n - 1].y - pts[0].y);
     double line_tol = (depth == 0)
-        ? std::min(tol, std::max(0.14, 0.045 * chord_len))
-        : std::min(tol, std::max(0.11, 0.035 * chord_len));
+        ? std::min(tol, std::max(0.24, 0.055 * chord_len))
+        : std::min(tol, std::max(0.16, 0.040 * chord_len));
 
     int wi_l = 1;
     double me_l = 0.0;
@@ -1052,15 +1052,43 @@ void fit_smooth_seg(const Vec2* pts, int n, double tol, int depth, std::vector<P
         out.push_back(p);
         return;
     }
-    // Sharp 2-leg piecewise-linear corner (`L + L`) check BEFORE higher-order curves
-    if (n >= 7 && wi_l >= 2 && wi_l <= n - 3) {
+    // Signed-curvature straight-line detector for long mechanical edges (V-fin blades, armor seams)
+    if (n >= 6 && chord_len >= 10.0) {
+        double dx_c = pts[n - 1].x - pts[0].x;
+        double dy_c = pts[n - 1].y - pts[0].y;
+        double inv_cl = 1.0 / chord_len;
+        double max_s = 0.0, sum_s = 0.0, sum_s2 = 0.0;
+        int cnt_m = n - 2;
+        for (int k = 1; k < n - 1; ++k) {
+            double s = ((pts[k].x - pts[0].x) * dy_c - (pts[k].y - pts[0].y) * dx_c) * inv_cl;
+            double as = std::abs(s);
+            if (as > max_s) max_s = as;
+            sum_s += s;
+            sum_s2 += s * s;
+        }
+        double rms_s = std::sqrt(sum_s2 / static_cast<double>(cnt_m));
+        double abs_mean_s = std::abs(sum_s / static_cast<double>(cnt_m));
+        bool is_osc_straight = (
+            rms_s <= std::max(0.36, 1.15 * tol)
+            && max_s <= std::min(1.35, 0.022 * chord_len)
+            && abs_mean_s <= 0.58 * rms_s
+        );
+        bool is_flat_straight = (rms_s <= 0.28 && max_s <= std::min(0.75, 0.015 * chord_len));
+        if (is_osc_straight || is_flat_straight) {
+            Prim p{}; p.kind = 0; p.v[0] = pts[n - 1].x; p.v[1] = pts[n - 1].y;
+            out.push_back(p);
+            return;
+        }
+    }
+    // Sharp 2-leg piecewise-linear mechanical corner/bevel (`L + L`) check BEFORE higher-order curves
+    if (n >= 6 && wi_l >= 2 && wi_l <= n - 3) {
         double v1x = pts[wi_l].x - pts[0].x, v1y = pts[wi_l].y - pts[0].y;
         double v2x = pts[n - 1].x - pts[wi_l].x, v2y = pts[n - 1].y - pts[wi_l].y;
         double l1 = std::hypot(v1x, v1y), l2 = std::hypot(v2x, v2y);
         if (l1 >= 1.5 && l2 >= 1.5) {
             double cos_t = (v1x * v2x + v1y * v2y) / (l1 * l2);
-            if (cos_t <= 0.80) {
-                double sub_lt = 0.42 * tol;
+            if (cos_t <= 0.85) {
+                double sub_lt = 0.78 * tol;
                 double me1 = 0.0, me2 = 0.0;
                 int w1 = 0, w2_i = 0;
                 if (try_fit_line(pts, wi_l + 1, sub_lt, me1, w1) &&

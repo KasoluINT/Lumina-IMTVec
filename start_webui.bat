@@ -4,7 +4,7 @@ setlocal EnableExtensions
 cd /d "%~dp0"
 
 echo ====================================================================
-echo   Lumina-IMTVec - Subpixel-Vec Studio v3.3.0 (Win/macOS Portable + V5-First + C++17)
+echo   Lumina-IMTVec - Subpixel-Vec Studio v3.3.1 (Win/macOS Portable + Flat/Grad + C++17)
 echo ====================================================================
 
 :: Guardrail: detect accidental standalone launch of an incremental patch folder without weights\
@@ -14,7 +14,7 @@ if not "%~1"=="--check-only" (
         echo [Notice] Missing weights\ ONNX models in current folder!
         echo          This folder looks like an incremental patch ^(no-weights^), NOT a full install.
         echo          - Already installed v3.1.x / v3.2.x? Use apply_patch.bat to update your old folder.
-        echo          - First-time install? Download Lumina-IMTVec-v3.3.0-windows-portable.zip ^(zero-setup^) or Lumina-IMTVec-v3.3.0-windows.zip.
+        echo          - First-time install? Download Lumina-IMTVec-v3.3.1-windows-portable.zip ^(zero-setup^) or Lumina-IMTVec-v3.3.1-windows.zip.
         echo.
         if exist "%~dp0apply_patch.bat" (
             echo Launching apply_patch.bat to help you update your existing installation...

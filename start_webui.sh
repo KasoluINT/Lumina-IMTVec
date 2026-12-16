@@ -5,7 +5,7 @@ APP_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$APP_DIR"
 
 echo "===================================================================="
-echo "  Lumina-IMTVec - Subpixel-Vec Studio v3.3.0 (macOS / Linux)"
+echo "  Lumina-IMTVec - Subpixel-Vec Studio v3.3.1 (macOS / Linux)"
 echo "===================================================================="
 
 # Guardrail: detect accidental standalone launch of an incremental patch folder without weights/
@@ -45,7 +45,7 @@ if [[ -z "$PY" ]]; then
   done
   if [[ -z "$SYS_PY" ]]; then
     echo "[Error] Python 3.10+ not found and no bundled runtime/ directory present."
-    echo "        Please download the zero-setup macOS portable package (Lumina-IMTVec-v3.3.0-macos-arm64-portable.tar.gz)."
+    echo "        Please download the zero-setup macOS portable package (Lumina-IMTVec-v3.3.1-macos-arm64-portable.tar.gz)."
     exit 1
   fi
   if "$SYS_PY" -c "$DEPS_CHECK" >/dev/null 2>&1; then

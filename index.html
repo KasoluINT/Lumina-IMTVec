@@ -1037,6 +1037,34 @@ button, input, a {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent);
 }
+.inline-callout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: var(--accent-tint);
+  border: 0.5px solid var(--accent-border);
+  font-size: var(--text-caption-2);
+  line-height: 1.35;
+  color: var(--label);
+}
+.inline-callout-btn {
+  flex-shrink: 0;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--accent-fill);
+  color: #ffffff;
+  font-size: var(--text-caption-2);
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: filter var(--dur-fast) ease-out, transform var(--dur-fast) ease-out;
+}
+.inline-callout-btn:hover { filter: brightness(1.08); }
+.inline-callout-btn:active { transform: scale(0.97); }
 
 /* Apple Disclosure Row (Advanced Overrides) */
 details.adv-details {
@@ -1688,7 +1716,7 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
   border: 1px solid transparent;
   cursor: pointer;
   flex-shrink: 0;
-  max-width: 236px;
+  max-width: 264px;
   transition: border-color var(--dur-fast) ease-out, background var(--dur-fast) ease-out;
 }
 .hist-item:hover { background: var(--fill-2); }
@@ -1731,6 +1759,9 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
   font-size: var(--text-caption-2);
   color: var(--hud-muted);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 174px;
   font-variant-numeric: tabular-nums;
 }
 .hist-del {
@@ -1909,9 +1940,9 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
           <div class="doc-title-row">
             <span class="brand-badge">Lumina-IMTVec</span>
             <h1 class="doc-title" id="docTitle">Subpixel-Vec Studio</h1>
-            <button type="button" class="ver-pill" id="verPill" title="点击检查 GitHub 最新版本">v3.3.0</button>
+            <button type="button" class="ver-pill" id="verPill" title="点击检查 GitHub 最新版本">v3.3.1</button>
           </div>
-          <div class="doc-sub" id="docSub">纯平涂亚像素矢量重构 · Lumina Studio 原生适配</div>
+          <div class="doc-sub" id="docSub">亚像素矢量重构 · 纯平涂分层 / 真 SVG 渐变</div>
         </div>
       </div>
     </div>
@@ -2007,10 +2038,10 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
           </div>
         </section>
 
-        <!-- Section 2: Gradient Stratification Tier -->
+        <!-- Section 2: Gradient Tier / True SVG Precision -->
         <section class="inspector-section" aria-label="渐变分阶档位">
           <div class="list-section-header">
-            <span class="sec-heading"><span class="sec-step">02</span><span>渐变分阶档位</span></span>
+            <span class="sec-heading"><span class="sec-step">02</span><span id="tierSecTitle">渐变分阶档位</span></span>
             <span class="sec-meta tabular" id="tierSummary">高 · ≤8 阶</span>
           </div>
           <div class="list">
@@ -2018,22 +2049,22 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
               <div class="tier-grid" id="tierGrid" role="group" aria-label="单区渐变最多阶数">
                 <button type="button" class="tier-card" data-tier="low" aria-pressed="false">
                   <span class="seg-main">低</span>
-                  <span class="seg-sub tabular">≤3 阶</span>
+                  <span class="seg-sub tabular" data-tier-sub="low">≤3 阶</span>
                   <span class="tier-bars" aria-hidden="true"><i class="lit-1"></i><i></i><i></i><i></i></span>
                 </button>
                 <button type="button" class="tier-card" data-tier="medium" aria-pressed="false">
                   <span class="seg-main">中</span>
-                  <span class="seg-sub tabular">≤5 阶</span>
+                  <span class="seg-sub tabular" data-tier-sub="medium">≤5 阶</span>
                   <span class="tier-bars" aria-hidden="true"><i class="lit-1"></i><i class="lit-2"></i><i></i><i></i></span>
                 </button>
                 <button type="button" class="tier-card active" data-tier="high" aria-pressed="true">
                   <span class="seg-main">高</span>
-                  <span class="seg-sub tabular">≤8 阶</span>
+                  <span class="seg-sub tabular" data-tier-sub="high">≤8 阶</span>
                   <span class="tier-bars" aria-hidden="true"><i class="lit-1"></i><i class="lit-2"></i><i class="lit-3"></i><i></i></span>
                 </button>
                 <button type="button" class="tier-card" data-tier="ultra" aria-pressed="false">
                   <span class="seg-main">极致</span>
-                  <span class="seg-sub tabular">≤14 阶</span>
+                  <span class="seg-sub tabular" data-tier-sub="ultra">≤14 阶</span>
                   <span class="tier-bars" aria-hidden="true"><i class="lit-1"></i><i class="lit-2"></i><i class="lit-3"></i><i class="lit-4"></i></span>
                 </button>
               </div>
@@ -2048,21 +2079,23 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
             <span class="sec-heading"><span class="sec-step">03</span><span>转换设置</span></span>
           </div>
           <div class="list">
-            <!-- Row 1: Output Profile (SVG gradient intentionally hidden for Lumina flat release) -->
-            <div class="list-row" id="gradGrid">
+            <!-- Row 1: Output Mode (Lumina Flat Stepped vs Commercial True SVG Gradients) -->
+            <div class="list-row list-row--stack">
               <div>
-                <div class="row-title">输出规格</div>
-                <div class="row-sub">顶层扁平路径 · 直通 Lumina 3D</div>
+                <div class="row-title">输出模式</div>
+                <div class="row-sub" id="gradModeDesc">顶层扁平纯平涂色块 · 直通 Lumina 3D 分层打印</div>
               </div>
-              <button type="button" class="spec-pill active" data-grad="solid" aria-pressed="true">纯平涂渐变</button>
-              <button type="button" class="spec-pill" data-grad="svg_gradient" hidden>真 SVG 矢量渐变</button>
+              <div class="segmented segmented--full" id="gradGrid" role="group" aria-label="矢量渐变输出模式">
+                <button type="button" class="active" data-grad="solid" aria-pressed="true">纯平涂分层</button>
+                <button type="button" data-grad="svg_gradient" aria-pressed="false">真 SVG 渐变</button>
+              </div>
             </div>
 
             <!-- Row 2: Anti-seam Gap Filler Switch -->
             <div class="list-row">
               <div>
                 <div class="row-title" id="gapFillerLbl">消除渲染缝隙</div>
-                <div class="row-sub">浏览零白缝 · Lumina 导入自动剥离</div>
+                <div class="row-sub" id="gapFillerSub">浏览零白缝 · Lumina 导入自动剥离</div>
               </div>
               <input type="checkbox" id="gapFillerChk" class="visually-hidden" checked>
               <button type="button" class="switch" id="gapFillerSwitch" role="switch" aria-checked="true" aria-labelledby="gapFillerLbl"></button>
@@ -2124,7 +2157,11 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
                 <button type="button" class="color-dot" data-bc="#ffe680" style="background:#ffe680;" title="奶黄 #ffe680" aria-label="奶黄"></button>
                 <button type="button" class="color-dot" data-bc="#7dd3fc" style="background:#7dd3fc;" title="天蓝 #7dd3fc" aria-label="天蓝"></button>
               </div>
-              <div class="adv-note">对透明底 PNG 及已开启「自动抠图去底」的作品生效；输出零重叠扁平路径，直通 Lumina 3D 分层。</div>
+              <div class="inline-callout" id="borderMattingHint" hidden>
+                <span>非透明底图片需开启「自动抠图去底」才能沿主体生成外边</span>
+                <button type="button" class="inline-callout-btn" id="quickEnableMattingBtn">一键开启</button>
+              </div>
+              <div class="adv-note">对透明底 PNG 及已开启「自动抠图去底」的作品生效，兼容纯平涂与真 SVG 渐变（外边恒为纯色零污染）；使用纯白厚边时，可点画布底栏深黑圆点清晰预览边缘。</div>
             </div>
 
             <!-- Row 3: Preprocess Mode -->
@@ -2151,7 +2188,7 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
               </summary>
               <div class="adv-body">
                 <div class="field-row">
-                  <label for="advColors">色数上限 (8–256)</label>
+                  <label for="advColors" id="advColorsLabel">色数上限 (8–256)</label>
                   <input type="number" class="field" id="advColors" min="8" max="256" step="1" value="128">
                 </div>
                 <div class="field-row">
@@ -2186,7 +2223,7 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
                   <button type="button" data-min-area="8" aria-pressed="false">8</button>
                   <button type="button" data-min-area="20" aria-pressed="false">20</button>
                 </div>
-                <div class="field-row" hidden>
+                <div class="field-row" id="advGradRmseRow" hidden>
                   <label for="advGradRmse">渐变合并 RMSE 阈值</label>
                   <input type="number" class="field" id="advGradRmse" min="2.0" max="14.0" step="0.2" value="5.8">
                 </div>
@@ -2230,7 +2267,7 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
 
         <!-- Split View Floating Labels -->
         <div class="stage-badge left glass-hud" id="badgeLeft" hidden>原图</div>
-        <div class="stage-badge right glass-hud" id="badgeRight" hidden>纯平涂渐变 · Lumina</div>
+        <div class="stage-badge right glass-hud" id="badgeRight" hidden>纯平涂分层 · Lumina</div>
 
         <!-- Empty State (Opaque Apple Card in Content Layer) -->
         <div class="empty-stage" id="emptyStage">
@@ -2243,7 +2280,7 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
             </svg>
           </div>
           <h2>开始重构你的插画</h2>
-          <p>拖入任意动漫插画或图标，以 V5 线条骨架与亚像素共享边界生成纯平涂矢量 SVG，直通 Lumina Layer Studio。</p>
+          <p>拖入任意动漫插画、广告海报或图标，可选「纯平涂分层（Lumina 3D）」或「真 SVG 渐变（线性/径向渐变，适配广告设计）」，并兼容自动抠图与白边。</p>
           <button type="button" class="btn btn--tinted" id="emptyPickBtn">选择图像</button>
         </div>
 
@@ -2345,10 +2382,10 @@ details.adv-details[open] .chevron-svg { transform: rotate(90deg); }
 
 <script>
 const TIER_INFO = {
-  low:    { label: '低',   steps: '≤3 阶',  colors: 56,  tol: 0.36, gradRmse: 8.0, desc: '单区渐变最多 3 阶 · 赛璐璐硬分层 / 3D 打印友好' },
-  medium: { label: '中',   steps: '≤5 阶',  colors: 88,  tol: 0.33, gradRmse: 6.8, desc: '单区渐变最多 5 阶 · 柔和均衡分层与轻巧体积' },
-  high:   { label: '高',   steps: '≤8 阶',  colors: 128, tol: 0.30, gradRmse: 5.8, desc: '单区渐变最多 8 阶 · 细腻腮红与肌肤光影（推荐）' },
-  ultra:  { label: '极致', steps: '≤14 阶', colors: 224, tol: 0.24, gradRmse: 3.8, desc: '单区渐变最多 14 阶 · 局部 PCA 微阶，近乎无断层' },
+  low:    { label: '低',   steps: '≤3 阶',  stops: '≤5 停点',  colors: 56,  tol: 0.36, gradRmse: 8.5, desc: '单区渐变最多 3 阶 · 赛璐璐硬分层 / 3D 打印友好',         gradDesc: '简洁合并 (RMSE 8.5) · 路径最精简，适合海报底图与扁平图标' },
+  medium: { label: '中',   steps: '≤5 阶',  stops: '≤7 停点',  colors: 88,  tol: 0.33, gradRmse: 6.8, desc: '单区渐变最多 5 阶 · 柔和均衡分层与轻巧体积',             gradDesc: '均衡平滑 (RMSE 6.8) · 线性/径向渐变体积轻巧，适合广告设计稿' },
+  high:   { label: '高',   steps: '≤8 阶',  stops: '≤9 停点',  colors: 128, tol: 0.30, gradRmse: 5.8, desc: '单区渐变最多 8 阶 · 细腻腮红与肌肤光影（推荐）',         gradDesc: '精细还原 (RMSE 5.8) · 细腻还原光影、彩虹与金属质感（推荐）' },
+  ultra:  { label: '极致', steps: '≤14 阶', stops: '≤13 停点', colors: 224, tol: 0.24, gradRmse: 3.8, desc: '单区渐变最多 14 阶 · 局部 PCA 微阶，近乎无断层',         gradDesc: '极致保真 (RMSE 3.8) · 多停点超柔过渡，近乎无损还原原图渐变' },
 };
 
 // Preview-only query hook (?theme=light|dark); default follows OS prefers-color-scheme per Apple HIG
@@ -2461,7 +2498,7 @@ document.addEventListener('click', (e) => {
 // Server info + remote GitHub update check
 let currentReleaseBuild = '';
 fetch('/api/info', { cache: 'no-store' }).then(r => r.json()).then(info => {
-  const vStr = 'v' + (info.release_version || '3.3.0');
+  const vStr = 'v' + (info.release_version || '3.3.1');
   currentReleaseBuild = String(info.release_build || '');
   $('verPill').dataset.baseVer = vStr;
   if (!$('verPill').textContent.includes('·')) $('verPill').textContent = vStr;
@@ -2586,7 +2623,7 @@ async function runIncrementalAutoUpdate() {
 
 async function checkRemoteUpdate(manual = false) {
   const pill = $('verPill');
-  const baseVer = pill.dataset.baseVer || pill.textContent.split(' ')[0] || 'v3.3.0';
+  const baseVer = pill.dataset.baseVer || pill.textContent.split(' ')[0] || 'v3.3.1';
   pill.dataset.baseVer = baseVer;
   if (manual) pill.textContent = `${baseVer} · 检查中...`;
   try {
@@ -2675,9 +2712,12 @@ function updateAdvSummary() {
   const ti = TIER_INFO[state.tier] || TIER_INFO.high;
   const cVal = $('advColors').value.trim() || String(ti.colors);
   const tVal = $('advTol').value.trim() || ti.tol.toFixed(2);
+  const gRmse = $('advGradRmse').value.trim() || ti.gradRmse.toFixed(1);
   const minA = parseMinArea($('advMinArea').value);
   const suffix = minA > 0 ? ` · ≥${formatMinArea(minA)}px²` : '';
-  $('advLiveSummary').textContent = `${cVal} 色 · ${tVal}${suffix}`;
+  $('advLiveSummary').textContent = state.grad === 'svg_gradient'
+    ? `RMSE ${gRmse} · ${tVal}${suffix}`
+    : `${cVal} 色 · ${tVal}${suffix}`;
 }
 
 function applyTierDefaultsToInputs(t) {
@@ -2689,6 +2729,35 @@ function applyTierDefaultsToInputs(t) {
   updateAdvSummary();
 }
 
+function syncGradModeUi() {
+  const isGrad = state.grad === 'svg_gradient';
+  document.querySelectorAll('#gradGrid button[data-grad]').forEach(x => {
+    const active = x.dataset.grad === state.grad;
+    x.classList.toggle('active', active);
+    x.setAttribute('aria-pressed', String(active));
+  });
+  $('gradModeDesc').textContent = isGrad
+    ? '原生 <linearGradient> / <radialGradient>（含焦点与椭圆渐变）· 适配广告平面设计 (AI / CorelDRAW / Figma)'
+    : '顶层扁平纯平涂色块 · 直通 Lumina 3D 分层打印';
+  $('gapFillerSub').textContent = isGrad
+    ? '网页预览零微缝 · 导出「无描边设计稿」可一键剥离描边'
+    : '浏览零白缝 · Lumina 导入自动剥离';
+  $('tierSecTitle').textContent = isGrad ? '真渐变拟合精度' : '渐变分阶档位';
+  document.querySelectorAll('#tierGrid [data-tier-sub]').forEach(el => {
+    const k = el.dataset.tierSub;
+    if (TIER_INFO[k]) el.textContent = isGrad ? TIER_INFO[k].stops : TIER_INFO[k].steps;
+  });
+  const ti = TIER_INFO[state.tier] || TIER_INFO.high;
+  $('tierSummary').textContent = `${ti.label} · ${isGrad ? ti.stops : ti.steps}`;
+  $('tierDesc').textContent = isGrad ? ti.gradDesc : ti.desc;
+  $('advGradRmseRow').hidden = !isGrad;
+  $('advColorsLabel').textContent = isGrad ? '基础色块上限 (8–256)' : '色数上限 (8–256)';
+  $('advNote').textContent = isGrad
+    ? '真渐变模式下仅限制合并前的基础色块数，不影响渐变平滑过渡；最小区块合并默认 0，切换档位不会重置。'
+    : '点击渐变档位时自动填入色数与容差默认值；最小区块合并默认 0（智能清噪并保护高反差小圆点），切换档位不会重置。';
+  updateAdvSummary();
+}
+
 function selectTier(t) {
   state.tier = t;
   state.advUserEdited = false;
@@ -2697,15 +2766,13 @@ function selectTier(t) {
     b.classList.toggle('active', active);
     b.setAttribute('aria-pressed', String(active));
   });
-  const ti = TIER_INFO[t];
-  $('tierSummary').textContent = `${ti.label} · ${ti.steps}`;
-  $('tierDesc').textContent = ti.desc;
+  syncGradModeUi();
   applyTierDefaultsToInputs(t);
 }
 document.querySelectorAll('#tierGrid button[data-tier]').forEach(b => {
   b.onclick = () => selectTier(b.dataset.tier);
 });
-['advColors', 'advTol'].forEach(id => {
+['advColors', 'advTol', 'advGradRmse'].forEach(id => {
   $(id).addEventListener('input', () => {
     state.advUserEdited = true;
     updateAdvSummary();
@@ -2719,6 +2786,9 @@ document.querySelectorAll('#tierGrid button[data-tier]').forEach(b => {
     } else if (id === 'advTol') {
       const f = parseFloat($(id).value);
       $(id).value = Number.isFinite(f) ? Math.max(0.10, Math.min(1.50, f)).toFixed(2) : ti.tol.toFixed(2);
+    } else if (id === 'advGradRmse') {
+      const g = parseFloat($(id).value);
+      $(id).value = Number.isFinite(g) ? Math.max(2.0, Math.min(14.0, g)).toFixed(1) : ti.gradRmse.toFixed(1);
     }
     updateAdvSummary();
   });
@@ -2748,13 +2818,10 @@ applyTierDefaultsToInputs(state.tier);
 document.querySelectorAll('#gradGrid button[data-grad]').forEach(b => {
   b.onclick = () => {
     state.grad = b.dataset.grad;
-    document.querySelectorAll('#gradGrid button[data-grad]').forEach(x => {
-      const active = x.dataset.grad === state.grad;
-      x.classList.toggle('active', active);
-      x.setAttribute('aria-pressed', String(active));
-    });
+    syncGradModeUi();
   };
 });
+syncGradModeUi();
 
 // Sync Apple role="switch" buttons with underlying checkboxes
 const gapChk = $('gapFillerChk');
@@ -2766,20 +2833,24 @@ function syncGapSwitch(checked) {
 gapSwitch.onclick = () => syncGapSwitch(!gapChk.checked);
 gapChk.onchange = () => syncGapSwitch(gapChk.checked);
 
-// Zero-weight Auto-Matting controls
+// Zero-weight Auto-Matting & Colored Outer Die-Cut Border controls
 const mattingChk = $('autoMattingChk');
 const mattingSwitch = $('autoMattingSwitch');
+const borderChk = $('outerBorderChk');
+const borderSwitch = $('outerBorderSwitch');
+function syncBorderMattingHint() {
+  const hint = $('borderMattingHint');
+  if (hint) hint.hidden = !(borderChk.checked && !mattingChk.checked);
+}
 function syncMattingSwitch(checked) {
   mattingChk.checked = Boolean(checked);
   mattingSwitch.setAttribute('aria-checked', String(mattingChk.checked));
   $('mattingSubBox').hidden = !mattingChk.checked;
+  syncBorderMattingHint();
 }
 mattingSwitch.onclick = () => syncMattingSwitch(!mattingChk.checked);
 mattingChk.onchange = () => syncMattingSwitch(mattingChk.checked);
 
-// Colored Outer Die-Cut Border controls
-const borderChk = $('outerBorderChk');
-const borderSwitch = $('outerBorderSwitch');
 function normalizeHex(raw) {
   const m = String(raw || '').trim().match(/^#?([0-9a-fA-F]{6})$/);
   return m ? ('#' + m[1].toLowerCase()) : '#ffffff';
@@ -2788,9 +2859,15 @@ function syncBorderSwitch(checked) {
   borderChk.checked = Boolean(checked);
   borderSwitch.setAttribute('aria-checked', String(borderChk.checked));
   $('outerBorderSubBox').hidden = !borderChk.checked;
+  syncBorderMattingHint();
 }
 borderSwitch.onclick = () => syncBorderSwitch(!borderChk.checked);
 borderChk.onchange = () => syncBorderSwitch(borderChk.checked);
+$('quickEnableMattingBtn').onclick = () => {
+  syncMattingSwitch(true);
+  showToast('已开启自动抠图去底，转换时将沿主体轮廓生成有色厚边', 'info');
+};
+syncBorderMattingHint();
 
 function syncBorderWidth(val) {
   const n = Math.max(1, Math.min(60, Math.round(parseFloat(val) || 10)));
@@ -3177,7 +3254,7 @@ function applyViewMode() {
     setImgSrcIfChanged($('imgBase'), srcUrl);
     setImgSrcIfChanged($('imgTop'), vecUrl);
     $('badgeLeft').textContent = '原图';
-    $('badgeRight').textContent = rec.params?.gradient_mode === 'svg_gradient' ? 'SVG 矢量渐变' : '纯平涂渐变 · Lumina';
+    $('badgeRight').textContent = rec.params?.gradient_mode === 'svg_gradient' ? '真 SVG 渐变' : '纯平涂分层 · Lumina';
   } else if (state.view === 'svg') {
     setImgSrcIfChanged($('imgBase'), vecUrl);
   } else if (state.view === 'wireframe') {
@@ -3191,18 +3268,22 @@ function applyViewMode() {
 function updateDocumentHeader(rec) {
   if (!rec) {
     $('docTitle').textContent = 'Subpixel-Vec Studio';
-    $('docSub').textContent = '纯平涂亚像素矢量重构 · Lumina Studio 原生适配';
+    $('docSub').textContent = '亚像素矢量重构 · 纯平涂分层 / 真 SVG 渐变';
     return;
   }
   $('docTitle').textContent = rec.filename || rec.id;
   const tk = rec.params?.color_tier || 'high';
   const dim = (rec.width && rec.height) ? `${rec.width} × ${rec.height} px` : 'Lumina-IMTVec';
+  const isTrueGrad = rec.params?.gradient_mode === 'svg_gradient';
+  const modeTag = isTrueGrad
+    ? `真SVG渐变 (${rec.n_linear_grads || 0}线/${rec.n_radial_grads || 0}径)`
+    : '纯平涂';
   const minAreaRec = Number(rec.params?.min_region_area) || 0;
   const minAreaPart = minAreaRec > 0 ? ` · ≥${formatMinArea(minAreaRec)}px²` : '';
   const matPart = (rec.matting_used && rec.matting_used !== 'off') ? ' · 自动抠图' : '';
   const bwRec = Number(rec.outer_border_width) || 0;
   const borderPart = bwRec > 0 ? ` · ${bwRec}px有色边` : '';
-  $('docSub').textContent = `${dim} · ${TIER_INFO[tk]?.label || tk}档 · 纯平涂${minAreaPart}${matPart}${borderPart}`;
+  $('docSub').textContent = `${dim} · ${TIER_INFO[tk]?.label || tk}档 · ${modeTag}${minAreaPart}${matPart}${borderPart}`;
 }
 
 function loadJobIntoStage(rec) {
@@ -3239,8 +3320,8 @@ function loadJobIntoStage(rec) {
     $('mCol').textContent = `${rec.n_colors ?? '—'} (${TIER_INFO[tk]?.label || tk})`;
     const mGradEl = $('mGrad');
     if (rec.params?.gradient_mode === 'svg_gradient') {
-      mGradEl.textContent = `${rec.n_linear_grads || 0} / ${rec.n_radial_grads || 0}`;
-      mGradEl.title = 'SVG 线性/径向渐变数量';
+      mGradEl.textContent = `${rec.n_linear_grads || 0} 线性 / ${rec.n_radial_grads || 0} 径向`;
+      mGradEl.title = 'SVG 线性 / 径向渐变数量';
     } else {
       mGradEl.textContent = '纯平涂 (Lumina)';
       mGradEl.title = 'V5 骨架 + S-CIELAB 通用平涂管线';
@@ -3249,15 +3330,25 @@ function loadJobIntoStage(rec) {
     $('mSize').textContent = rec.svg_kb ? `${rec.svg_kb >= 1024 ? (rec.svg_kb / 1024).toFixed(2) + ' MB' : rec.svg_kb + ' KB'}` : '—';
     $('mTime').textContent = timeStr;
 
+    const isTrueGrad = rec.params?.gradient_mode === 'svg_gradient';
     const summaryEl = $('hudSummary');
     summaryEl.textContent = '';
     const s1 = document.createElement('strong');
     s1.textContent = psnrStr;
     summaryEl.appendChild(s1);
-    summaryEl.appendChild(document.createTextNode(` · ${rec.n_colors ?? '—'} 色 · ${rec.seconds ? rec.seconds + 's' : '—'}`));
+    const midSum = isTrueGrad
+      ? ` · ${rec.n_linear_grads || 0}线/${rec.n_radial_grads || 0}径`
+      : ` · ${rec.n_colors ?? '—'} 色`;
+    summaryEl.appendChild(document.createTextNode(`${midSum} · ${rec.seconds ? rec.seconds + 's' : '—'}`));
 
     $('dlSvgBtn').href = `/file/${rec.id}/svg?download=1`;
     $('dlPureBtn').href = `/file/${rec.id}/svg?pure_fill=1&download=1`;
+    $('dlPureBtn').innerHTML = isTrueGrad
+      ? '<span>无描边<span class="tb-lbl-long"> 设计稿</span></span>'
+      : '<span>Lumina<span class="tb-lbl-long"> 零描边</span></span>';
+    $('dlPureBtn').title = isTrueGrad
+      ? '一键剥离预览防缝描边层，保留全部 <defs> 线性/径向渐变（最适配 AI / CorelDRAW / Figma）'
+      : '一键剥离补缝描边层，输出零描边顶层扁平纯填充 SVG（Lumina Studio 最快导入）';
     $('dlPngBtn').href = `/file/${rec.id}/png?scale=2&download=1`;
     ['dlSvgBtn', 'dlPureBtn', 'dlPngBtn'].forEach(id => $(id).classList.remove('disabled'));
   } else if (rec.status === 'error') {
@@ -3546,10 +3637,12 @@ async function refreshHistory() {
       const tk = rec.params?.color_tier || 'high';
       const gm = rec.params?.gradient_mode === 'svg_gradient' ? 'SVG渐变' : '纯平涂';
       const minAreaRec = Number(rec.params?.min_region_area) || 0;
-      const subMid = minAreaRec > 0 ? `≥${formatMinArea(minAreaRec)}px²` : gm;
-      subEl.textContent = rec.status === 'done'
-        ? `${TIER_INFO[tk]?.label || tk} · ${subMid} · ${rec.psnr_db || '—'}dB`
+      const modeAndArea = minAreaRec > 0 ? `${gm} · ≥${formatMinArea(minAreaRec)}px²` : gm;
+      const subText = rec.status === 'done'
+        ? `${TIER_INFO[tk]?.label || tk} · ${modeAndArea} · ${rec.psnr_db || '—'}dB`
         : (rec.status === 'error' ? '未完成 · 可重算或删除' : '处理中...');
+      subEl.textContent = subText;
+      subEl.title = subText;
       meta.appendChild(nameEl);
       meta.appendChild(subEl);
 

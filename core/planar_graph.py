@@ -664,6 +664,7 @@ def extract_subpixel_planar_graph(
         preserve_fine_rims=preserve_fine_rims,
     )
     if res_cpp is not None:
+        _fair_long_soft_chains_1x(res_cpp, reg_2x, v4)
         return res_cpp
 
     h2, w2 = reg_2x.shape
@@ -1036,10 +1037,98 @@ def extract_subpixel_planar_graph(
             )
         )
 
-    return PlanarGraph(
+    graph = PlanarGraph(
         width_1x=w2 // 2,
         height_1x=h2 // 2,
         n_regions=n_reg,
         chains=chains,
         region_loops=region_loops,
     )
+    _fair_long_soft_chains_1x(graph, reg_2x, v4)
+    return graph
+
+
+def _fair_long_soft_chains_1x(graph: PlanarGraph, reg_2x: np.ndarray, v4) -> None:
+    """Scale-adaptive tapered Gaussian fairing on long pure soft-gradient shading chains (`bnd < 0.22`).
+
+    Eliminates medium-scale (`4..15 px`) sawtooth ripples along soft airbrush/skin shadow terminators
+    while keeping endpoints 100% locked (planar watertightness guaranteed) and NEVER touching CNN
+    linework, hard cel edges, thin bands (`min_r < 3.5`), or small regions (`min_area < 1200`).
+    Runs identically on both C++17 and pure-Python graph outputs for 100% dual-track bit parity.
+    """
+    h2, w2 = reg_2x.shape
+    n_reg = int(reg_2x.max()) + 1
+    if n_reg < 2 or not graph.chains:
+        return
+    bnd_raw = getattr(v4, "boundary", None)
+    if bnd_raw is None:
+        return
+    bnd_2x = cv2.resize(bnd_raw.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
+    areas = np.bincount(reg_2x.ravel(), minlength=n_reg)
+    perim = np.zeros(n_reg, dtype=np.int64)
+    dh = reg_2x[:-1, :] != reg_2x[1:, :]
+    dv = reg_2x[:, :-1] != reg_2x[:, 1:]
+    if np.any(dh):
+        perim += np.bincount(reg_2x[:-1, :][dh], minlength=n_reg)
+        perim += np.bincount(reg_2x[1:, :][dh], minlength=n_reg)
+    if np.any(dv):
+        perim += np.bincount(reg_2x[:, :-1][dv], minlength=n_reg)
+        perim += np.bincount(reg_2x[:, 1:][dv], minlength=n_reg)
+    reg_r = areas.astype(np.float64) / np.maximum(perim.astype(np.float64), 4.0)
+
+    for ch in graph.chains:
+        if not ch.is_soft_grad or len(ch.pts_1x) < 24:
+            continue
+        rr, rl = ch.reg_right, ch.reg_left
+        if rr < 0 or rl < 0:
+            continue
+        min_a = min(int(areas[rr]), int(areas[rl]))
+        min_r = min(float(reg_r[rr]), float(reg_r[rl]))
+        if min_a < 1200 or min_r < 3.5:
+            continue
+        pts = ch.pts_1x
+        n = len(pts)
+        i0 = 3 if (not ch.is_closed and n >= 10) else 0
+        i1 = (n - 3) if (not ch.is_closed and n >= 10) else n
+        ix = np.clip(np.rint(pts[i0:i1, 0] * 2.0 - 0.5).astype(np.intp), 0, w2 - 1)
+        iy = np.clip(np.rint(pts[i0:i1, 1] * 2.0 - 0.5).astype(np.intp), 0, h2 - 1)
+        if float(np.mean(bnd_2x[iy, ix])) >= 0.22:
+            continue
+
+        if n >= 80 and min_r >= 10.0:
+            sigma = 8.5
+            max_disp = min(4.0, 0.35 * min_r)
+        elif n >= 40 and min_r >= 6.0:
+            sigma = 5.0
+            max_disp = min(2.8, 0.30 * min_r)
+        else:
+            sigma = 3.0
+            max_disp = min(1.8, 0.28 * min_r)
+        k = max(5, int(round(sigma * 4.0)) | 1)
+
+        if ch.is_closed:
+            ring = pts[:-1]
+            m = len(ring)
+            if m < 12:
+                continue
+            pad_n = min(k // 2, m - 1)
+            ext = np.vstack([ring[-pad_n:], ring, ring[:pad_n]])
+            sm = cv2.GaussianBlur(
+                ext.astype(np.float64), (1, k), sigma, borderType=cv2.BORDER_REPLICATE
+            )[pad_n : pad_n + m]
+            delta = sm - ring
+            dlen = np.hypot(delta[:, 0], delta[:, 1])
+            sc = np.where(dlen > max_disp, max_disp / np.maximum(dlen, 1e-9), 1.0)
+            ring_new = ring + delta * sc[:, None]
+            ch.pts_1x = np.vstack([ring_new, ring_new[:1]])
+        else:
+            sm = cv2.GaussianBlur(pts.astype(np.float64), (1, k), sigma, borderType=cv2.BORDER_REPLICATE)
+            taper_len = min(14.0, max(4.0, n * 0.25))
+            taper = np.minimum(np.arange(n), np.arange(n)[::-1]).astype(np.float64)
+            w_t = np.clip(taper / taper_len, 0.0, 1.0)
+            # Smoothstep taper (`3t^2 - 2t^3`) avoids tangent kinks at pinned junctions
+            w_t = w_t * w_t * (3.0 - 2.0 * w_t)
+            delta = (sm - pts) * w_t[:, None]
+            dlen = np.hypot(delta[:, 0], delta[:, 1])
+            sc = np.where(dlen > max_disp, max_disp / np.maximum(dlen, 1e-9), 1.0)
+            ch.pts_1x = pts + delta * sc[:, None]

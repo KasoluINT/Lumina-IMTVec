@@ -1,4 +1,4 @@
-"""Lumina-IMTVec · Subpixel-Vec v3.3.0 Command-Line Interface."""
+"""Lumina-IMTVec · Subpixel-Vec v3.3.1 Command-Line Interface."""
 from __future__ import annotations
 
 import argparse
@@ -11,7 +11,7 @@ from core.vectorizer import COLOR_TIERS, vectorize_image_subpixel
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="lumina-subpixel-vec",
-        description="Lumina-IMTVec · Subpixel-Vec v3.3.0 — Win/macOS Portable · V5-First Zero-Line-Break & Lumina-Native Subpixel Planar SVG Vectorizer",
+        description="Lumina-IMTVec · Subpixel-Vec v3.3.1 — Win/macOS Portable · V5-First Flat-Color & True SVG Gradient Planar Vectorizer",
     )
     ap.add_argument("input", type=Path, help="Input raster image (PNG/JPG/WebP)")
     ap.add_argument("-o", "--output", type=Path, default=None, help="Output SVG path (default: <input>.svg)")
@@ -21,8 +21,9 @@ def main(argv: list[str] | None = None) -> int:
         "--gradient",
         choices=["solid", "svg_gradient"],
         default="solid",
-        help="Gradient mode: solid (纯平涂渐变, Lumina Studio native default) | svg_gradient (true SVG gradients)",
+        help="Gradient mode: solid (纯平涂渐变, Lumina 3D default) | svg_gradient (真 SVG 渐变: 线性/焦点/椭圆径向渐变，适配广告平面设计)",
     )
+    ap.add_argument("--max-grad-rmse", type=float, default=None, help="Optional RMSE threshold (2.0..14.0) for svg_gradient merging")
     ap.add_argument(
         "--profile",
         choices=["auto", "lumina", "standard"],
@@ -66,6 +67,7 @@ def main(argv: list[str] | None = None) -> int:
         gap_filler_width=args.gap_filler,
         gradient_mode=args.gradient,
         output_profile=args.profile,
+        max_grad_rmse=args.max_grad_rmse,
         auto_params=args.auto_params,
         auto_matting=bool(args.auto_matting),
         matting_remove_holes=not bool(args.keep_holes),

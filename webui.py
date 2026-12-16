@@ -1,4 +1,4 @@
-"""Lumina-IMTVec · Subpixel-Vec Studio v3.3.0 WebUI Server (`python -B webui.py --port 8092`).
+"""Lumina-IMTVec · Subpixel-Vec Studio v3.3.1 WebUI Server (`python -B webui.py --port 8092`).
 
 Zero-framework multithreaded HTTP server built on Python standard library `ThreadingHTTPServer`:
   - V5 Two-Stage Line-Boundary CNN + Lightweight ONNX Adaptive Meta-Parameter Predictor (`1.37 KB`)
@@ -51,7 +51,7 @@ OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 PARENT_PROJECT = "Lumina-IMTVec"
 SUBPROJECT_NAME = "Lumina-Subpixel-Vec"
-RELEASE_VERSION = "3.3.0"
+RELEASE_VERSION = "3.3.1"
 GITHUB_REPO = "KasoluINT/Lumina-IMTVec"
 _VALID_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
@@ -199,6 +199,7 @@ def _to_wireframe_svg(svg_text: str) -> str:
     """Convert planar SVG (grouped or top-level Lumina format) into a crisp topological shared-boundary wireframe."""
     base = re.sub(r'\s*<g id="gap-filler"[^>]*>.*?</g>', "", svg_text, flags=re.DOTALL)
     base = re.sub(r'\s*<path\b[^>]*\bclass="[^"]*\bqq3d-gap-filler\b[^"]*"[^>]*/>', "", base)
+    base = re.sub(r'\s*<rect\b[^>]*\bclass="[^"]*\bgrad-overlay\b[^"]*"[^>]*/>', "", base)
     base = re.sub(r"\s*<defs>.*?</defs>", "", base, flags=re.DOTALL)
     if 'id="planar-fills"' in base:
         base = re.sub(

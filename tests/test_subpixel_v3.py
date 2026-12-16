@@ -1082,6 +1082,109 @@ def test_v5_first_zero_line_break_and_cpp_parity() -> None:
     print(f"[TESTS PASS] 0-MB V5-First zero-line-break (Q45 recall={recall:.1f}%, PSNR={psnr:.2f}dB, {res.n_colors}c/{res.n_regions}r, C++/Py parity)")
 
 
+def test_true_svg_gradient_advertising_and_matting_border() -> None:
+    """Verify commercial True SVG Gradient mode (rainbow, chrome, 3D focal sphere, rotated ellipse) + auto-matting + white/colored border."""
+    from webui import _strip_gap_filler
+
+    h, w = 384, 384
+    img = np.full((h, w, 3), (235, 240, 246), dtype=np.uint8)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+
+    # 1) 4-stop vivid rainbow banner (top-left)
+    x0, y0, x1, y1 = 28, 28, 182, 116
+    ma = (xx >= x0) & (xx < x1) & (yy >= y0) & (yy < y1)
+    ta = np.clip((xx - x0) / (x1 - x0), 0.0, 1.0)
+    su = np.array([0.0, 0.35, 0.70, 1.0])
+    sc = np.array([[228, 22, 138], [252, 118, 24], [255, 228, 46], [34, 206, 232]], dtype=np.float32)
+    for c in range(3):
+        img[ma, c] = np.clip(np.rint(np.interp(ta[ma], su, sc[:, c])), 0, 255).astype(np.uint8)
+    cv2.rectangle(img, (x0, y0), (x1, y1), (20, 24, 34), 2, cv2.LINE_AA)
+
+    # 2) Symmetric chrome metallic bar (top-right: dark -> bright -> dark)
+    bx0, by0, bx1, by1 = 202, 28, 356, 116
+    mb = (xx >= bx0) & (xx < bx1) & (yy >= by0) & (yy < by1)
+    tb = np.clip((yy - by0) / (by1 - by0), 0.0, 1.0)
+    mu = np.array([0.0, 0.48, 1.0])
+    mc = np.array([[24, 36, 70], [248, 252, 255], [20, 30, 58]], dtype=np.float32)
+    for c in range(3):
+        img[mb, c] = np.clip(np.rint(np.interp(tb[mb], mu, mc[:, c])), 0, 255).astype(np.uint8)
+    cv2.rectangle(img, (bx0, by0), (bx1, by1), (15, 20, 32), 2, cv2.LINE_AA)
+
+    # 3) 3D glossy sphere with off-center SVG 1.1 focal highlight (bottom-left)
+    cx, cy, r_sp, fx, fy = 106.0, 256.0, 72.0, 82.0, 228.0
+    m_sp = np.hypot(xx - cx, yy - cy) <= r_sp
+    dx_p, dy_p = xx[m_sp] - fx, yy[m_sp] - fy
+    dcx, dcy = fx - cx, fy - cy
+    qa = dx_p * dx_p + dy_p * dy_p
+    qb = 2.0 * (dx_p * dcx + dy_p * dcy)
+    qc = dcx * dcx + dcy * dcy - r_sp * r_sp
+    t_hit = (-qb + np.sqrt(np.maximum(0.0, qb * qb - 4.0 * qa * qc))) / np.maximum(2.0 * qa, 1e-6)
+    u_c = np.where(qa < 1e-6, 0.0, np.clip(1.0 / np.maximum(t_hit, 1e-6), 0.0, 1.0))
+    sp_u = np.array([0.0, 0.25, 0.72, 1.0])
+    sp_c = np.array([[255, 248, 242], [255, 118, 92], [182, 22, 54], [62, 8, 28]], dtype=np.float32)
+    for c in range(3):
+        img[m_sp, c] = np.clip(np.rint(np.interp(u_c, sp_u, sp_c[:, c])), 0, 255).astype(np.uint8)
+    cv2.circle(img, (int(cx), int(cy)), int(r_sp), (28, 10, 18), 2, cv2.LINE_AA)
+
+    # 4) Rotated elliptical spotlight (bottom-right)
+    ex, ey, erx, ery, eang = 278.0, 256.0, 74.0, 48.0, np.deg2rad(-30.0)
+    ca, sa = np.cos(eang), np.sin(eang)
+    lx = (xx - ex) * ca + (yy - ey) * sa
+    ly = -(xx - ex) * sa + (yy - ey) * ca
+    u_e = np.hypot(lx / erx, ly / ery)
+    m_el = u_e <= 1.0
+    el_u = np.array([0.0, 0.55, 1.0])
+    el_c = np.array([[240, 255, 175], [46, 206, 152], [14, 52, 92]], dtype=np.float32)
+    for c in range(3):
+        img[m_el, c] = np.clip(np.rint(np.interp(np.clip(u_e[m_el], 0.0, 1.0), el_u, el_c[:, c])), 0, 255).astype(np.uint8)
+    cv2.ellipse(img, (int(ex), int(ey)), (int(erx), int(ery)), -30.0, 0, 360, (12, 24, 40), 2, cv2.LINE_AA)
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "ad_grad_poster.png"
+        Image.fromarray(img).save(p)
+
+        # A. Plain True SVG Gradient mode
+        res = vectorize_image_subpixel(
+            p, color_tier="high", preprocess_mode="off", gradient_mode="svg_gradient", gap_filler_width=0.0,
+        )
+        assert res.output_profile == "standard"
+        assert res.n_linear_grads >= 2 and res.n_radial_grads >= 2
+        assert 'fx="' in res.svg_text and 'gradientTransform="' in res.svg_text
+        ren = render_svg_rgba(res.svg_text, w, h)[:, :, :3].astype(np.float32)
+        psnr = 10.0 * float(np.log10((255.0 ** 2) / max(float(np.mean((img.astype(np.float32) - ren) ** 2)), 1e-6)))
+        assert psnr >= 34.5, f"True SVG advertising PSNR too low: {psnr:.2f} dB"
+
+        # B. Compatible with Auto-Matting + 10px Pure White Outer Border + gap-filler stripping!
+        res_mb = vectorize_image_subpixel(
+            p,
+            color_tier="high",
+            preprocess_mode="off",
+            gradient_mode="svg_gradient",
+            gap_filler_width=1.0,
+            auto_matting=True,
+            matting_tol=24.0,
+            outer_border_width=10.0,
+            outer_border_color="#ffffff",
+        )
+        assert res_mb.has_transparency is True
+        assert res_mb.matting_used != "off"
+        assert abs(res_mb.outer_border_width - 10.0) < 1e-3 and res_mb.outer_border_color == "#ffffff"
+        assert res_mb.n_linear_grads >= 2 and res_mb.n_radial_grads >= 2
+        stripped = _strip_gap_filler(res_mb.svg_text)
+        assert "<defs>" in stripped and "Gradient" in stripped and "gap-filler" not in stripped
+        ren_mb = render_svg_rgba(stripped, w, h)
+        assert int(ren_mb[4, 4, 3]) == 0, "Exterior must stay transparent after auto-matting in svg_gradient mode"
+        # Pixel 5px outside top edge of rainbow banner (y=23, x=105) must be EXACT pure white #ffffff!
+        bpx = ren_mb[23, 105]
+        assert int(bpx[3]) == 255 and int(bpx[0]) == 255 and int(bpx[1]) == 255 and int(bpx[2]) == 255, (
+            f"White outer border contaminated in svg_gradient mode: got RGBA={bpx.tolist()}"
+        )
+    print(
+        f"[TESTS PASS] True SVG Gradient (PSNR={psnr:.2f}dB, lin={res.n_linear_grads}, rad={res.n_radial_grads}, "
+        f"focal+ellip=OK) + Auto-Matting & Pure #ffffff White Border + clean design strip!"
+    )
+
+
 if __name__ == "__main__":
     test_supported_rim_chain()
     test_rim_transition_follows_connected_evidence()
@@ -1101,4 +1204,5 @@ if __name__ == "__main__":
     test_dual_track_updater_contract()
     test_zero_weight_matting_and_colored_outer_border()
     test_v5_first_zero_line_break_and_cpp_parity()
+    test_true_svg_gradient_advertising_and_matting_border()
     print("ALL SUBPIXEL-VEC CONTRACT TESTS PASSED!")

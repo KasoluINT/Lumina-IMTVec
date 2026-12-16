@@ -1,5 +1,22 @@
 # Changelog
 
+## [3.3.1] - 2026-12-16 — Pure Flat-Color Tightening, True SVG Gradient Rewrite & Dual-Mode WebUI Polish
+- **Pure Flat-Color Tightening & Soft-Contour Straight-Line Refinement (`core/inverse_color.py`, `core/deblur_quant.py`, `core/planar_graph.py`, `core/primitive_fit.py`, `core/subpixel_accel_cpp.cpp`, `core/_subpixel_accel_cpp.dll`)**:
+  - Tightens flat-color quantization and disables inverse-PSF overshoot on soft skin/blush regions via `calibrate_soft_gradient_domes_2x`, eliminating abrupt dark blush patches while shrinking unique color counts across all 15 benchmark artworks (e.g. `STAR 185→145c`, `A6 283→218c`, `A4 112→63c`, `Raiden 180→156c`, `Reg1 92→85c`).
+  - Adds low-contrast boundary blister cleanup (`auto_blister_max_2x=80, dE≤6.5`) in `absorb_small_regions_2x` and shared C++17 / pure-Python long soft-chain fairing (`_fair_long_soft_chains_1x`).
+  - Refines straight-line segment fitting in both pure Python and the rebuilt portable baseline x86-64 C++17 accelerator (`L` primitive count `+31.8% ~ +50.9%`, 15/15 benchmark SVGs smaller than `v3.3.0` with zero line breaks or red-line bleed).
+- **Rewritten Commercial True SVG Gradient Engine (`core/svg_gradient.py`, `core/vectorizer.py`, `cli.py`, `webui.py`)**:
+  - Rebuilds `core/svg_gradient.py` to support native `<linearGradient>` and circular / focal / elliptical `<radialGradient>` fills with seamless `<rect class="grad-overlay">` smooth-domain overlays while preserving sharp V5 line skeletons.
+  - Full compatibility with RGBA transparency, 0-MB `auto_matting`, and custom constant-distance colored outer borders (`outer_border_width` / `outer_border_color`, strictly pure solid color with zero gradient contamination).
+  - Supports `?pure_fill=1` (strips preview `qq3d-gap-filler` while keeping all `<defs>` gradients intact for Illustrator / CorelDRAW / Figma) and strips `<rect class="grad-overlay">` cleanly in wireframe mode (`?mode=wireframe`).
+- **Dual-Mode Apple HIG WebUI Polish (`index.html`, `webui.py`, `core/updater.py`)**:
+  - Exposes dual output modes (**「纯平涂分层」** vs **「真 SVG 渐变」**) with synchronized tier precision labels (`≤3/5/8/14 阶` vs `≤5/7/9/13 停点`), `基础色块上限 (8–256)` + `渐变合并 RMSE 阈值` clarity, unified empty-state & split-badge copy, and dual-mode `?pure_fill=1` download labels (`Lumina 零描边` vs `无描边 设计稿`).
+  - Preserves both mode tag and minimum-region threshold side-by-side in history cards (`高 · SVG渐变 · ≥4px² · 28.34dB`), and adds a 1-click **「一键开启」** inline callout inside Outer Border settings whenever Auto-Matting is disabled.
+- **Regression Suite (`tests/test_subpixel_v3.py`)**:
+  - Expands to **19/19** contract tests passing across both portable C++17 and pure-Python (`LUMINA_DISABLE_CPP=1` / `LIMTVEC_DISABLE_CPP=1`) tracks.
+
+---
+
 ## [3.3.0] - 2026-12-14 — Windows & macOS Zero-Env Portable Editions + Cross-Platform Shared Incremental Auto-Updates
 - **Windows Zero-Setup Portable Edition (`Lumina-IMTVec-v3.3.0-windows-portable.zip`)**:
   - Bundles official relocatable **Windows Embeddable Python 3.12 (`runtime/`)** with all production dependencies preinstalled offline (`numpy`, `pillow`, `opencv-python-headless`, `scipy`, `scikit-image`, `onnxruntime-directml`, `resvg-py`, plus `vcruntime140.dll`), requiring **zero Python installation, zero pip/uv downloads, and zero proxy/accelerator**.

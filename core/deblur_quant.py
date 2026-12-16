@@ -22,7 +22,11 @@ from skimage.measure import label as sk_label
 
 from .atomic_faces import grow_atomic_faces_2x
 from .cavity_color import srgb_to_toe_oklab
-from .inverse_color import consolidate_palette_jnd, solve_inverse_psf_colors_2x
+from .inverse_color import (
+    calibrate_soft_gradient_domes_2x,
+    consolidate_palette_jnd,
+    solve_inverse_psf_colors_2x,
+)
 from .jnd_color import ciede2000_scalar
 from .line_skeleton import extract_cnn_line_skeleton_2x
 from .perceptual_merge import (
@@ -692,6 +696,7 @@ def absorb_small_regions_2x(
 
     hard_min_2x = max(2, int(round(4.0 * float(min_region_area_px)))) if explicit else max(0, int(max_speck_area_2x))
     auto_crumb_max_2x = 16  # 4.0 px^2 smart boundary-crumb ceiling in Auto mode
+    auto_blister_max_2x = 80  # 20.0 px^2 ultra-low-contrast boundary blister ceiling (kills shading spikes)
     max_passes = 12 if explicit else 2
 
     cur = reg_2x.astype(np.int32).copy()
@@ -709,7 +714,7 @@ def absorb_small_regions_2x(
         if n_reg < 2:
             break
         areas = np.bincount(cur.ravel(), minlength=n_reg).astype(np.int64)
-        cand_lim = hard_min_2x if explicit else max(hard_min_2x + 1, auto_crumb_max_2x + 1)
+        cand_lim = hard_min_2x if explicit else max(hard_min_2x + 1, auto_blister_max_2x + 1)
         small_ids = np.nonzero((areas > 0) & (areas < cand_lim))[0]
         if len(small_ids) == 0:
             break
@@ -787,9 +792,28 @@ def absorb_small_regions_2x(
                     else:
                         max_nb_a = max(int(areas[nb]) for nb, _ in nbs)
                         is_sk_line = sk_m is not None and float(sk_m[r]) >= 0.30 and ar > 10
-                        if max_nb_a >= 3 * ar and (not is_sk_line) and best_de <= 36.0:
+                        # Protect strict bright specular catchlight peaks (e.g. eye catchlight sitting on the
+                        # dark lash/pupil border: strictly brighter than EVERY neighbor by >= 12 L*), while
+                        # still absorbing all dark/intermediate boundary crumbs around eye corners & lashes!
+                        nb_Ls = [float(pal_labs[int(cur_pal[nb]), 0]) for nb, _ in nbs]
+                        lr_L = float(lr[0])
+                        is_bright_catchlight = (
+                            ar >= 6
+                            and best_de >= 18.0
+                            and lr_L > max(nb_Ls) + 12.0
+                        )
+                        if max_nb_a >= 3 * ar and (not is_sk_line) and (not is_bright_catchlight) and best_de <= 36.0:
                             par[r] = best_nb
                             merged = True
+                elif ar <= auto_blister_max_2x and len(nbs) >= 2:
+                    # Ultra-low-contrast boundary blister (e.g. 12 px^2 faint sweat/JPEG dent sitting on a soft
+                    # chest/skin shading seam): absorbs cleanly into its nearly identical massive host so it
+                    # never creates a spiky T-junction dent along smooth shading contours!
+                    max_nb_a = max(int(areas[nb]) for nb, _ in nbs)
+                    is_sk_line = sk_m is not None and float(sk_m[r]) >= 0.25
+                    if max_nb_a >= 15 * ar and (not is_sk_line) and best_de <= 6.5:
+                        par[r] = best_nb
+                        merged = True
 
         if not merged:
             break
@@ -1139,7 +1163,14 @@ def segment_unified_planar_2x(
     debleed_s = float(adaptive_cfg.debleed_scale) if adaptive_cfg is not None else 1.0
     vivid_c_ratio = float(adaptive_cfg.vivid_chroma_ratio) if adaptive_cfg is not None else 0.72
     face_rgbs = solve_inverse_psf_colors_2x(
-        pre_fid, n_pre, sr_base, sr_clean, skel_2x=skel_field.skel_2x, n_iters=5, debleed_scale=debleed_s,
+        pre_fid,
+        n_pre,
+        sr_base,
+        sr_clean,
+        skel_2x=skel_field.skel_2x,
+        bnd_2x=bnd_2x,
+        n_iters=5,
+        debleed_scale=debleed_s,
     )[rim_parent]
     if refine_halos:
         cur_fid, face_rgbs = refine_rim_contacts_2x(
@@ -1213,4 +1244,13 @@ def segment_unified_planar_2x(
             skel_2x=skel_field.skel_2x,
             y_flare=float(y_flare),
         )
+    reg_2x, reg_pal, pal_hexes = calibrate_soft_gradient_domes_2x(
+        reg_2x,
+        reg_pal,
+        pal_hexes,
+        sr_base,
+        bnd_2x,
+        skel_2x=skel_field.skel_2x,
+        y_flare=float(y_flare),
+    )
     return reg_2x, reg_pal, pal_hexes, sr_clean
