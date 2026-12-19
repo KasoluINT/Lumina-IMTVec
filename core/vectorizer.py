@@ -21,6 +21,13 @@ import numpy as np
 from PIL import Image
 
 from .adaptive_params import MetaParams, resolve_adaptive_config
+from .alpha_overlay_2x import (
+    AlphaOverlayCavity,
+    apply_alpha_overlays_solid_2x,
+    build_alpha_overlay_truesvg_defs_and_els,
+    detect_and_decompose_alpha_overlays_2x,
+    prepare_alpha_overlays_truesvg_2x,
+)
 from .auto_matting import (
     add_colored_outer_border_2x,
     compute_zero_weight_bg_mask_1x,
@@ -399,7 +406,33 @@ def vectorize_image_subpixel(
     use_adaptive = str(auto_params).strip().lower() != "off" or meta_override is not None
     eff_taubin = max(4, min(16, int(round(float(n_taubin) * float(adaptive_cfg.n_taubin_scale)))))
 
-    # 3. Unified Single-Layer First-Class CNN Skeleton + Plan A S-CIELAB Planar Segmentation
+    # 2c. Pre-Stage-3 Super-Gradient Overlay Cavity Discovery & 2x Physical Layer Separation
+    #     Runs BEFORE Stage 3 so World 1 (V5 clear contours, text, strokes, frames) and World 2
+    #     (super-gradient cavities partitioned strictly on pure `G_2x`) are 100% disjoint!
+    #     Fast early exit (~15-30ms, returns []) on regular cel/anime/flat/pure-gradient illustrations!
+    excl_ov_1x: np.ndarray | None = None
+    if alpha_1x is not None:
+        excl_ov_1x = alpha_1x < 128
+    if auto_bg_1x is not None and bool(np.any(auto_bg_1x)):
+        excl_ov_1x = auto_bg_1x if excl_ov_1x is None else (excl_ov_1x | auto_bg_1x)
+
+    overlay_cavities: list[AlphaOverlayCavity] = detect_and_decompose_alpha_overlays_2x(
+        clean_1x,
+        v4.boundary,
+        trans_1x=excl_ov_1x,
+        min_region_area_px=max(0.0, float(min_region_area)),
+        sr_2x=sr_2x,
+    )
+    overlay_mask_2x: np.ndarray | None = None
+    if overlay_cavities:
+        overlay_mask_2x = np.zeros((h2, w2), dtype=bool)
+        for cav in overlay_cavities:
+            y0_c, y1_c, x0_c, x1_c = cav.bbox_1x
+            overlay_mask_2x[y0_c * 2 : y1_c * 2, x0_c * 2 : x1_c * 2] |= cav.m_2x
+
+    # 3. World 1 — Unified Single-Layer First-Class CNN Skeleton + Plan A S-CIELAB Planar Segmentation
+    #    (When super-gradient overlay cavities are present, they are masked out as an immutable void so
+    #     original clear contours/text/strokes partition with 0% interference and 0% palette theft!)
     _prog(0.46, f"一等公民骨架保护与 S-CIELAB 感知并色 · {tier['label']} 档分阶（单区 ≤{eff_max_steps} 阶）...")
     reg_2x, reg_pal, pal_hexes, sr_clean_2x = segment_unified_planar_2x(
         sr_2x,
@@ -417,9 +450,26 @@ def vectorize_image_subpixel(
         csf_small_gain=eff_csf_gain,
         min_region_area_px=max(0.0, float(min_region_area)),
         adaptive_cfg=adaptive_cfg if use_adaptive else None,
+        exclude_mask_2x=overlay_mask_2x,
     )
 
-    # 3a. Snap auto-matting mask cleanly to 2x planar regions & optionally grow constant-distance colored outer border
+    # 3a. World 2 (Solid Mode) — Partition Super-Gradient Cavities Exclusively on `G_2x` + 2x Alpha
+    #     and slot cleanly into the masked-out void (zero overwrite of World-1 clear boundaries!)
+    if overlay_cavities and gmode == "solid":
+        _prog(0.52, f"执行 2× 纯净背景 G_2x 独立分阶与图层合成（{len(overlay_cavities)} 个渐变叠加腔）...")
+        reg_2x, reg_pal, pal_hexes, sr_2x, v4.boundary = apply_alpha_overlays_solid_2x(
+            reg_2x,
+            reg_pal,
+            pal_hexes,
+            sr_2x,
+            v4.boundary,
+            overlay_cavities,
+            max_grad_steps=eff_max_steps,
+            min_region_area_px=max(0.0, float(min_region_area)),
+            pre_masked=True,
+        )
+
+    # 3b. Snap auto-matting mask cleanly to 2x planar regions & optionally grow constant-distance colored outer border
     if auto_bg_1x is not None and bool(np.any(auto_bg_1x)):
         trans_2x = snap_bg_mask_to_planar_regions_2x(reg_2x, auto_bg_1x)
 
@@ -482,12 +532,33 @@ def vectorize_image_subpixel(
     pal_gray = (0.299 * pal_rgbs[:, 0] + 0.587 * pal_rgbs[:, 1] + 0.114 * pal_rgbs[:, 2]).astype(np.float32) / 255.0
     pal_plab = srgb_to_toe_oklab(pal_rgbs)
 
-    # 3b. True SVG Gradient Mode (`<linearGradient>` + circular / off-center focal / elliptical `<radialGradient>`)
+    # 3c. True SVG Gradient Mode (`<linearGradient>` + circular / off-center focal / elliptical `<radialGradient>`)
     # Uses continuous V5-restored `sr_2x` (never stale/stepped colors) while locking `trans_rids`, `border_rids` & V5 strokes!
     radial_hints: set[int] = set()
     sr_grad_2x: np.ndarray = sr_clean_2x
     bnd_grad_2x: np.ndarray | None = None
+    overlay_rid_map: dict[int, AlphaOverlayCavity] = {}
     if gmode == "svg_gradient":
+        if overlay_cavities:
+            _prog(0.58, f"构建 2× 物理分离真渐变图层与羽化叠加蒙版（{len(overlay_cavities)} 个腔）...")
+            reg_2x, reg_pal, pal_hexes, sr_2x, v4.boundary, overlay_rid_map = prepare_alpha_overlays_truesvg_2x(
+                reg_2x, reg_pal, pal_hexes, sr_2x, v4.boundary, overlay_cavities, pre_masked=True,
+            )
+            n_ov_cur = int(reg_2x.max()) + 1
+            tot_ov = np.bincount(reg_2x.ravel(), minlength=n_ov_cur)
+            if trans_2x is not None:
+                t_ov = np.bincount(reg_2x[trans_2x].ravel(), minlength=n_ov_cur)
+                trans_rids = {int(r) for r in range(n_ov_cur) if tot_ov[r] > 0 and t_ov[r] > 0.5 * tot_ov[r]}
+            if border_mask_2x is not None:
+                b_ov = np.bincount(reg_2x[border_mask_2x].ravel(), minlength=n_ov_cur)
+                border_rids = {int(r) for r in range(n_ov_cur) if tot_ov[r] > 0 and b_ov[r] > 0.5 * tot_ov[r]}
+            pal_rgbs = np.array(
+                [[int(hx[1:3], 16), int(hx[3:5], 16), int(hx[5:7], 16)] for hx in pal_hexes],
+                dtype=np.uint8,
+            )
+            pal_gray = (0.299 * pal_rgbs[:, 0] + 0.587 * pal_rgbs[:, 1] + 0.114 * pal_rgbs[:, 2]).astype(np.float32) / 255.0
+            pal_plab = srgb_to_toe_oklab(pal_rgbs)
+
         _prog(0.60, "合并平滑渐变域并拟合真 SVG 线性 / 径向渐变...")
         bnd_2x = cv2.resize(v4.boundary.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
         if trans_2x is not None:
@@ -520,7 +591,7 @@ def vectorize_image_subpixel(
             sr_grad_2x,
             bnd_2x,
             max_grad_rmse=eff_grad_rmse,
-            locked_rids=trans_rids | border_rids,
+            locked_rids=trans_rids | border_rids | set(overlay_rid_map.keys()),
             skel_2x=skel_grad_2x,
             lc_2x=lc_grad_2x,
             max_stops=eff_max_stops,
@@ -533,6 +604,17 @@ def vectorize_image_subpixel(
         if border_mask_2x is not None:
             b_cnt = np.bincount(reg_2x[border_mask_2x].ravel(), minlength=n_cur)
             border_rids = {int(r) for r in range(n_cur) if tot_cnt[r] > 0 and b_cnt[r] > 0.5 * tot_cnt[r]}
+        if overlay_cavities:
+            new_ov_map: dict[int, AlphaOverlayCavity] = {}
+            for cav in overlay_cavities:
+                y0_c, y1_c, x0_c, x1_c = cav.bbox_1x
+                sub_r = reg_2x[y0_c * 2 : y1_c * 2, x0_c * 2 : x1_c * 2][cav.m_2x]
+                if sub_r.size > 0:
+                    vals_r, cnts_r = np.unique(sub_r, return_counts=True)
+                    best_r = int(vals_r[int(np.argmax(cnts_r))])
+                    if best_r not in trans_rids and best_r not in border_rids:
+                        new_ov_map[best_r] = cav
+            overlay_rid_map = new_ov_map
 
     reg_gray = pal_gray[reg_pal].copy()
     reg_plab = pal_plab[reg_pal]
@@ -554,7 +636,7 @@ def vectorize_image_subpixel(
     # Transparent exterior & colored outer border regions carry original background AA on the inner foreground
     # seam (white, black, colored, or smooth gradient) and synthetic border AA on the outer die-cut seam ->
     # sample local `sr_2x` flanks (`-1.0`) so BOTH inner & outer seams stay razor-smooth for any bg/border color!
-    for br_id in border_rids | trans_rids:
+    for br_id in border_rids | trans_rids | set(overlay_rid_map.keys()):
         if 0 <= br_id < len(reg_gray):
             reg_gray[br_id] = -1.0
 
@@ -577,7 +659,7 @@ def vectorize_image_subpixel(
             sr_grad_2x,
             bnd_2x=bnd_grad_2x,
             radial_hints=radial_hints,
-            locked_rids=trans_rids,
+            locked_rids=trans_rids | set(overlay_rid_map.keys()),
             exact_solid_rids=border_rids,
             skel_2x=skel_grad_2x,
             min_grad_area_2x=100,
@@ -656,7 +738,20 @@ def vectorize_image_subpixel(
         if subpaths:
             d_joined = " ".join(subpaths)
             overlay_els: list[str] = []
-            if fill_specs is not None:
+            if rid in overlay_rid_map:
+                fill_attr, overlay_els, d_lin, d_rad = build_alpha_overlay_truesvg_defs_and_els(
+                    rid,
+                    d_joined,
+                    overlay_rid_map[rid],
+                    defs_lines,
+                    max_stops=eff_max_stops,
+                    tol=eff_tol_used,
+                    min_region_area_px=max(0.0, float(min_region_area)),
+                )
+                n_lin_g += d_lin
+                n_rad_g += d_rad
+                used_colors.add(pal_hexes[int(reg_pal[rid])].lower())
+            elif fill_specs is not None:
                 sp = fill_specs[rid]
                 fill_attr = build_svg_defs_and_fill_attr(rid, sp, defs_lines)
                 if sp.kind == "linear" and fill_attr.startswith("url("):

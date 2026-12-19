@@ -841,6 +841,146 @@ def absorb_small_regions_2x(
     return cur.astype(np.int32), cur_pal, new_hexes
 
 
+def absorb_gradient_edge_blisters_2x(
+    reg_2x: np.ndarray,
+    reg_pal: np.ndarray,
+    pal_hexes: list[str],
+    bnd_2x: np.ndarray,
+    *,
+    skel_2x: np.ndarray | None = None,
+    locked_pids: set[int] | None = None,
+    max_blister_area_2x: int = 260,
+    y_flare: float = 0.015,
+) -> tuple[np.ndarray, np.ndarray, list[str]]:
+    """Eliminate single-sided semi-circular edge blisters clinging to the hard side wall of a gradient slice.
+
+    Unlike genuine transverse gradient bands (which span between >=2 hard walls or form full-width steps),
+    a side-wall blister touches ONLY ONE hard outer wall (`B`, mean_bnd >= 0.38) and is cupped inside ONE
+    dominant soft-walled host slice (`A`, mean_bnd < 0.34, area >= 3.5x), with either same-gradient color
+    (`dE00 <= 18.0`) or optical AA blend between `A` and `B`. Strictly protects V5 strokes, transverse
+    gradient slices, enclosed details, and bright specular catchlights!
+    """
+    n_reg_init = int(reg_2x.max()) + 1
+    if n_reg_init < 3:
+        return reg_2x, reg_pal, pal_hexes
+
+    cur = reg_2x.astype(np.int32).copy()
+    cur_pal = reg_pal.astype(np.int32).copy()
+    pal_rgbs = np.array(
+        [[int(hx[1:3], 16), int(hx[3:5], 16), int(hx[5:7], 16)] for hx in pal_hexes],
+        dtype=np.float64,
+    )
+    pal_labs = rgb_to_mesopic_cielab(pal_rgbs, y_flare=float(y_flare)).astype(np.float64)
+    pal_ok = srgb_to_toe_oklab(pal_rgbs.astype(np.uint8).reshape(-1, 1, 3)).reshape(-1, 3).astype(np.float64) * 100.0
+    sk_flat = skel_2x.astype(np.uint8).ravel() if skel_2x is not None else None
+    locked_set = locked_pids or set()
+
+    for _ in range(3):
+        n_reg = int(cur.max()) + 1
+        if n_reg < 3:
+            break
+        areas = np.bincount(cur.ravel(), minlength=n_reg).astype(np.int64)
+        cand_ids = np.nonzero((areas > 0) & (areas <= int(max_blister_area_2x)))[0]
+        if len(cand_ids) == 0:
+            break
+
+        ea, eb, w_arr, mb_arr, perim_arr = _extract_rag_and_perim(cur, bnd_2x, n_reg)
+        if len(ea) == 0:
+            break
+        adj: list[list[tuple[int, int, float]]] = [[] for _ in range(n_reg)]
+        for u, v, w_uv, mb_uv in zip(ea.tolist(), eb.tolist(), w_arr.tolist(), mb_arr.tolist()):
+            adj[u].append((v, w_uv, mb_uv))
+            adj[v].append((u, w_uv, mb_uv))
+
+        sk_m = (
+            (np.bincount(cur.ravel(), weights=sk_flat, minlength=n_reg) / np.maximum(areas, 1))
+            if sk_flat is not None
+            else None
+        )
+
+        par = np.arange(n_reg, dtype=np.int32)
+        merged = False
+        for r in sorted(cand_ids.tolist(), key=lambda x: (int(areas[x]), x)):
+            if int(cur_pal[r]) in locked_set:
+                continue
+            if sk_m is not None and float(sk_m[r]) >= 0.22:
+                continue
+            nbs = adj[r]
+            if len(nbs) < 2:
+                continue
+            ar = int(areas[r])
+            pr = float(max(int(perim_arr[r]), 1))
+            # Classify edges into hard exterior walls vs soft interior gradient seams
+            hard_nbs = [(nb, w_rn, mb) for nb, w_rn, mb in nbs if mb >= 0.38 and w_rn >= max(3, int(0.12 * pr))]
+            soft_nbs = [
+                (nb, w_rn, mb)
+                for nb, w_rn, mb in nbs
+                if mb < 0.34 and int(areas[nb]) >= max(3 * ar, ar + 120) and int(cur_pal[nb]) not in locked_set
+            ]
+            # Key topological invariant (Image 2): a side-wall blister touches ONLY 1 hard wall (`B`) and is
+            # cupped by a single dominant soft host slice (`A`); transverse gradient slices touch >=2 hard walls!
+            if len(hard_nbs) != 1 or not soft_nbs:
+                continue
+            b_nb, w_b, _ = hard_nbs[0]
+            a_nb, w_a, _ = max(soft_nbs, key=lambda t: (t[1], int(areas[t[0]])))
+            if (float(w_b) / pr) < 0.22 or (float(w_a) / pr) < 0.32:
+                continue
+            # Shallow semi-circular / sliver profile against wall B (mean depth <= 5.0 subpx)
+            if (float(ar) / max(float(w_b), 1.0)) > 5.2:
+                continue
+
+            lr = pal_labs[int(cur_pal[r])]
+            la = pal_labs[int(cur_pal[a_nb])]
+            de_a = ciede2000_scalar(*lr, *la)
+            # Strictly protect bright specular catchlights
+            nb_Ls = [float(pal_labs[int(cur_pal[nb]), 0]) for nb, _, _ in nbs if int(cur_pal[nb]) not in locked_set]
+            if nb_Ls and float(lr[0]) > max(nb_Ls) + 12.0 and de_a >= 16.0:
+                continue
+
+            absorb_ok = False
+            if de_a <= 18.5:
+                absorb_ok = True
+            elif int(cur_pal[b_nb]) not in locked_set:
+                # Optical AA blend test along linear Oklab segment A -- B
+                ok_r = pal_ok[int(cur_pal[r])]
+                ok_a = pal_ok[int(cur_pal[a_nb])]
+                ok_b = pal_ok[int(cur_pal[b_nb])]
+                ab = ok_b - ok_a
+                ab_l = float(np.linalg.norm(ab))
+                if ab_l >= 10.0:
+                    t_p = float(np.dot(ok_r - ok_a, ab)) / (ab_l * ab_l)
+                    d_perp = float(np.linalg.norm(ok_r - (ok_a + np.clip(t_p, 0.0, 1.0) * ab)))
+                    if 0.02 <= t_p <= 0.98 and d_perp <= 7.5:
+                        absorb_ok = True
+
+            if absorb_ok:
+                par[r] = a_nb
+                merged = True
+
+        if not merged:
+            break
+
+        for i in range(n_reg):
+            root = int(par[i])
+            while par[root] != root:
+                root = int(par[root])
+            par[i] = root
+        pal_grid = cur_pal[par[cur]]
+        cur = (sk_label(pal_grid + 1, connectivity=1) - 1).astype(np.int32)
+        n_new = int(cur.max()) + 1
+        cur_pal = np.zeros(n_new, dtype=np.int32)
+        cur_pal[cur.ravel()] = pal_grid.ravel()
+
+    used_p = np.unique(cur_pal)
+    remap = np.full(len(pal_hexes), -1, dtype=np.int32)
+    new_hexes: list[str] = []
+    for ni, op in enumerate(used_p.tolist()):
+        remap[op] = ni
+        new_hexes.append(pal_hexes[op])
+    cur_pal = remap[cur_pal].astype(np.int32)
+    return cur.astype(np.int32), cur_pal, new_hexes
+
+
 def _absorb_degenerate_specks_2x(
     reg_2x: np.ndarray,
     reg_pal: np.ndarray,
@@ -874,8 +1014,14 @@ def segment_unified_planar_2x(
     min_region_area_2x: int = 4,
     min_region_area_px: float = 0.0,
     adaptive_cfg=None,
+    exclude_mask_2x: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[str], np.ndarray]:
-    """Unified single-layer planar color partition at 2x resolution (V5 CNN Skeleton + Plan A S-CIELAB)."""
+    """Unified single-layer planar color partition at 2x resolution (V5 CNN Skeleton + Plan A S-CIELAB).
+
+    When `exclude_mask_2x` is supplied (verified super-gradient overlay cavities), World 1 partitions
+    STRICTLY `~exclude_mask_2x` (V5 clear contours, strokes, text, frames) with zero palette theft and
+    zero border-to-gradient merging, leaving `exclude_mask_2x` as an immutable locked sentinel void.
+    """
     del target_colors, rd_scale, min_pal_dist, csf_small_gain, span_mult
     h2, w2 = sr_2x.shape[:2]
     eff_jb = float(jnd_base) * (float(adaptive_cfg.jnd_base_mult) if adaptive_cfg is not None else 1.0)
@@ -895,16 +1041,53 @@ def segment_unified_planar_2x(
     tx_2x = cv2.resize(v4.tx.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
     ty_2x = cv2.resize(v4.ty.astype(np.float32), (w2, h2), interpolation=cv2.INTER_LINEAR)
 
+    has_excl = (
+        exclude_mask_2x is not None
+        and exclude_mask_2x.shape == (h2, w2)
+        and bool(np.any(exclude_mask_2x))
+    )
+    excl_m = exclude_mask_2x.astype(bool, copy=False) if has_excl else None
+    sentinel_rgb: np.ndarray | None = None
+    if has_excl and excl_m is not None:
+        k3_ex = np.ones((3, 3), dtype=np.uint8)
+        excl_in_rim = excl_m & (cv2.dilate((~excl_m).astype(np.uint8), k3_ex) > 0)
+        excl_out_rim = (cv2.dilate(excl_m.astype(np.uint8), k3_ex) > 0) & (~excl_m)
+        # Hard V5 perimeter wall right on the inside edge of `exclude_mask_2x` blocks any bleed between World 1 & World 2
+        bnd_2x = bnd_2x.copy()
+        bnd_2x[excl_m] = 0.0
+        bnd_2x[excl_in_rim] = 1.0
+        # Choose a bright cube-corner sentinel RGB maximally distant in Oklab from World-1 border pixels
+        rim_ok = (
+            srgb_to_toe_oklab(sr_2x[excl_out_rim].reshape(-1, 1, 3)).reshape(-1, 3)
+            if excl_out_rim.any()
+            else np.zeros((1, 3), dtype=np.float32)
+        )
+        bright_cands = np.array(
+            [[0, 255, 0], [0, 255, 255], [255, 255, 0], [255, 0, 255], [120, 255, 180]],
+            dtype=np.uint8,
+        )
+        cand_ok = srgb_to_toe_oklab(bright_cands.reshape(-1, 1, 3)).reshape(-1, 3)
+        best_ci, best_d = 0, -1.0
+        for ci in range(len(bright_cands)):
+            d_ci = float(np.percentile(np.linalg.norm(rim_ok - cand_ok[ci : ci + 1], axis=1), 5))
+            if d_ci > best_d:
+                best_d, best_ci = d_ci, ci
+        sentinel_rgb = bright_cands[best_ci]
+
     # 1. Pyramid boundary-blocked anisotropic gradient interior smoothing
     sr_base = _diffuse_gradient_interiors_2x(sr_2x, bnd_2x, n_iters_half=18, n_iters_1x=10, sigma_b=0.14, sigma_c=0.085)
 
     # 2. CNN Topological Line Skeleton Extraction (elevates lines, hairlines & outlines to First-Class Citizens!)
     skel_field = extract_cnn_line_skeleton_2x(v4, sr_base)
+    if has_excl and excl_m is not None:
+        skel_field.skel_2x = skel_field.skel_2x & (~excl_m)
+        skel_field.stroke_body_2x = skel_field.stroke_body_2x & (~excl_m)
+        skel_field.ic_2x = np.where(excl_m, np.float32(0.0), skel_field.ic_2x)
     ic_2x = skel_field.ic_2x
 
     # 3. Plateau-guarded bilinear AA/blur unmixing along smooth V5 normal (100% protects `skel_2x`)
     if unmix_iters > 0:
-        sr_clean = np.ascontiguousarray(
+        sr_clean_real = np.ascontiguousarray(
             unmix_aa_edges_2x(
                 sr_base, bnd_2x, tx_2x, ty_2x,
                 ink_center_2x=ic_2x,
@@ -914,12 +1097,21 @@ def segment_unified_planar_2x(
             dtype=np.uint8,
         )
     else:
-        sr_clean = np.ascontiguousarray(sr_base, dtype=np.uint8)
+        sr_clean_real = np.ascontiguousarray(sr_base, dtype=np.uint8)
+
+    if has_excl and excl_m is not None and sentinel_rgb is not None:
+        sr_clean = sr_clean_real.copy()
+        sr_clean[excl_m] = sentinel_rgb
+    else:
+        sr_clean = sr_clean_real
 
     # 4. Phase F1: V5-Wall-Blocked Atomic Faces with First-Class CNN Stroke Isolation ("先成面")
     plab_2x = srgb_to_toe_oklab(sr_clean)
     plab_w = np.ascontiguousarray(_weighted_oklab_image_f32(plab_2x, cw=2.4), dtype=np.float32)
     sr_srgb_2x = np.ascontiguousarray(sr_2x.astype(np.float32) * (1.0 / 255.0), dtype=np.float32)
+    if has_excl and excl_m is not None and sentinel_rgb is not None:
+        sr_srgb_2x = sr_srgb_2x.copy()
+        sr_srgb_2x[excl_m] = sentinel_rgb.astype(np.float32) * (1.0 / 255.0)
     cur_fid, n_f = grow_atomic_faces_2x(
         plab_w, sr_srgb_2x, bnd_2x, ic_2x,
         skel_2x=skel_field.skel_2x,
@@ -1159,14 +1351,14 @@ def segment_unified_planar_2x(
     rim_parent = rim_parent[sw2_parent]
 
     # 8. Core-Eroded & Spine-Weighted Inverse-PSF Pure Color Reconstruction + O(P) Mesopic JND Palette Consolidation
-    # Colours are solved on the pre-regularization faces (true pixels) and inherited by the regularized geometry
+    # Colours are solved on the pre-regularization faces (true pixels, never sentinel!) and inherited by regularized geometry
     debleed_s = float(adaptive_cfg.debleed_scale) if adaptive_cfg is not None else 1.0
     vivid_c_ratio = float(adaptive_cfg.vivid_chroma_ratio) if adaptive_cfg is not None else 0.72
     face_rgbs = solve_inverse_psf_colors_2x(
         pre_fid,
         n_pre,
         sr_base,
-        sr_clean,
+        sr_clean_real,
         skel_2x=skel_field.skel_2x,
         bnd_2x=bnd_2x,
         n_iters=5,
@@ -1180,13 +1372,40 @@ def segment_unified_planar_2x(
             cur_fid, sr_clean, face_rgbs, bnd_2x, float(adaptive_cfg.rim_max_gap_reach),
         )
         n_f = len(face_rgbs)
+
+    exact_cap_w1 = exact_target_colors
+    if has_excl and excl_m is not None and sentinel_rgb is not None:
+        # Keep the exact `exclude_mask_2x` void footprint 100% invariant after rim/boundary smoothing!
+        tot_f = np.bincount(cur_fid.ravel(), minlength=n_f)
+        hit_f = np.bincount(cur_fid[excl_m].ravel(), minlength=n_f)
+        is_excl_f = (tot_f > 0) & (hit_f > 0.5 * tot_f)
+        leaked_out = (~excl_m) & is_excl_f[cur_fid]
+        if leaked_out.any():
+            valid_w1 = (~excl_m) & (~leaked_out)
+            if valid_w1.any():
+                _, nn_l = cv2.distanceTransformWithLabels(
+                    (~valid_w1).astype(np.uint8), cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL,
+                )
+                vy, vx = np.where(valid_w1)
+                ly, lx = np.where(leaked_out)
+                li = nn_l[ly, lx] - 1
+                ok_l = (li >= 0) & (li < len(vy))
+                cur_fid = cur_fid.copy()
+                cur_fid[ly[ok_l], lx[ok_l]] = cur_fid[vy[li[ok_l]], vx[li[ok_l]]]
+        excl_fid_id = len(face_rgbs)
+        cur_fid = np.where(excl_m, excl_fid_id, cur_fid).astype(np.int32)
+        face_rgbs = np.vstack([face_rgbs, sentinel_rgb.reshape(1, 3)]).astype(np.uint8)
+        n_f = len(face_rgbs)
+        if exact_target_colors is not None:
+            exact_cap_w1 = int(exact_target_colors) + 1
+
     reg_2x, reg_pal, pal_rgbs, pal_labs = consolidate_palette_jnd(
         cur_fid,
         n_f,
         face_rgbs,
         bnd_2x=bnd_2x,
         pal_merge_jnd=eff_pal_jnd,
-        target_colors=exact_target_colors,
+        target_colors=exact_cap_w1,
         vivid_chroma_ratio=vivid_c_ratio,
         y_flare=float(y_flare),
     )
@@ -1205,13 +1424,13 @@ def segment_unified_planar_2x(
         stroke_body_2x=skel_field.stroke_body_2x,
         max_grad_steps=int(max_grad_steps),
         allow_subdivide=bool(subdivide_gradients),
-        exact_target_colors=exact_target_colors,
+        exact_target_colors=exact_cap_w1,
         jnd_base=eff_jb,
         pal_merge_jnd=eff_pal_jnd,
         a_ricco=eff_a_ricco,
         y_flare=float(y_flare),
     )
-    over_color_cap = exact_target_colors is not None and len(pal_hexes) > int(exact_target_colors)
+    over_color_cap = exact_cap_w1 is not None and len(pal_hexes) > int(exact_cap_w1)
     need_post_dedup = len(pal_hexes) > 1 and (
         over_color_cap or ((not subdivide_gradients) and len(pal_hexes) > n_pre_cap)
     )
@@ -1226,7 +1445,7 @@ def segment_unified_planar_2x(
             cap_rgbs,
             bnd_2x=bnd_2x,
             pal_merge_jnd=eff_pal_jnd * 0.70,
-            target_colors=exact_target_colors,
+            target_colors=exact_cap_w1,
             small_boost=0.40,
             disconnected_mult=1.0,
             enable_pass2=False,
@@ -1244,6 +1463,19 @@ def segment_unified_planar_2x(
             skel_2x=skel_field.skel_2x,
             y_flare=float(y_flare),
         )
+    locked_sent_pids: set[int] = set()
+    if has_excl and sentinel_rgb is not None:
+        sent_hx_b = f"#{int(sentinel_rgb[0]):02x}{int(sentinel_rgb[1]):02x}{int(sentinel_rgb[2]):02x}"
+        locked_sent_pids = {i for i, hx in enumerate(pal_hexes) if hx.lower() == sent_hx_b.lower()}
+    reg_2x, reg_pal, pal_hexes = absorb_gradient_edge_blisters_2x(
+        reg_2x,
+        reg_pal,
+        pal_hexes,
+        bnd_2x,
+        skel_2x=skel_field.skel_2x,
+        locked_pids=locked_sent_pids,
+        y_flare=float(y_flare),
+    )
     reg_2x, reg_pal, pal_hexes = calibrate_soft_gradient_domes_2x(
         reg_2x,
         reg_pal,
@@ -1253,4 +1485,24 @@ def segment_unified_planar_2x(
         skel_2x=skel_field.skel_2x,
         y_flare=float(y_flare),
     )
-    return reg_2x, reg_pal, pal_hexes, sr_clean
+    if has_excl and excl_m is not None and sentinel_rgb is not None:
+        # Final post-step-cap invariance guard: guarantee 0 pixels outside `excl_m` ever inherit the
+        # sentinel void color, and 100% of `excl_m` stays isolated in a dedicated sentinel region.
+        sent_hex = f"#{int(sentinel_rgb[0]):02x}{int(sentinel_rgb[1]):02x}{int(sentinel_rgb[2]):02x}"
+        sent_pids = {i for i, hx in enumerate(pal_hexes) if hx.lower() == sent_hex.lower()}
+        if sent_pids:
+            pix_is_sent = np.isin(reg_pal[reg_2x], list(sent_pids))
+            leak_post = (~excl_m) & pix_is_sent
+            if leak_post.any():
+                valid_post = (~excl_m) & (~leak_post)
+                if valid_post.any():
+                    _, nn_p = cv2.distanceTransformWithLabels(
+                        (~valid_post).astype(np.uint8), cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL,
+                    )
+                    vy, vx = np.where(valid_post)
+                    ly, lx = np.where(leak_post)
+                    li = nn_p[ly, lx] - 1
+                    ok_p = (li >= 0) & (li < len(vy))
+                    reg_2x = reg_2x.copy()
+                    reg_2x[ly[ok_p], lx[ok_p]] = reg_2x[vy[li[ok_p]], vx[li[ok_p]]]
+    return reg_2x, reg_pal, pal_hexes, sr_clean_real

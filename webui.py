@@ -200,7 +200,9 @@ def _to_wireframe_svg(svg_text: str) -> str:
     base = re.sub(r'\s*<g id="gap-filler"[^>]*>.*?</g>', "", svg_text, flags=re.DOTALL)
     base = re.sub(r'\s*<path\b[^>]*\bclass="[^"]*\bqq3d-gap-filler\b[^"]*"[^>]*/>', "", base)
     base = re.sub(r'\s*<rect\b[^>]*\bclass="[^"]*\bgrad-overlay\b[^"]*"[^>]*/>', "", base)
+    base = re.sub(r'\s*<path\b[^>]*\bfill="url\(#ov-glow-[^"]+\)"[^>]*/>', "", base)
     base = re.sub(r"\s*<defs>.*?</defs>", "", base, flags=re.DOTALL)
+    base = re.sub(r'\sclip-path="url\(#[^"]+\)"', "", base)
     if 'id="planar-fills"' in base:
         base = re.sub(
             r'<g id="planar-fills"[^>]*>',

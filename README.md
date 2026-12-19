@@ -253,7 +253,7 @@ flowchart LR
 
 - **源码运行**：安装 `requirements.txt` 并将最新 Release 中的 4 个精简 ONNX 权重（`line_boundary_v5.onnx`、`line_refiner_v5_stage2.onnx`、`boundary_contour_v4.onnx`、`meta_param_predictor.onnx`）放入 `weights/` 即可运行 `python -B webui.py --port 8092`。
 - **双轨切换**：默认启用便携 C++17 加速库；如需在纯 Python 模式下调试算法或验证数值一致性，运行前设置环境变量 `LUMINA_DISABLE_CPP=1`（或 `LIMTVEC_DISABLE_CPP=1`）。
-- **契约单测（19/19）**：
+- **契约单测（20/20）**：
   ```bash
   python -B webui.py --check-only
   python -B tests/test_subpixel_v3.py

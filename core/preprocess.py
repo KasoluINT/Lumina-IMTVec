@@ -523,14 +523,13 @@ def restore_structure_guided_2x(
         alpha_b=24.0,
         n_iters=3,
     )
-    if eff_pat >= 0.25:
-        pur = dt_filter_guided(
-            pur, pur, wall_p,
-            sigma_s=3.5 + 5.0 * eff_pat,
-            sigma_r=0.048 + 0.072 * eff_pat,
-            alpha_b=28.0,
-            n_iters=2,
-        )
+    pur = dt_filter_guided(
+        pur, pur, wall_p,
+        sigma_s=3.5 + 5.0 * eff_pat,
+        sigma_r=0.048 + 0.072 * eff_pat,
+        alpha_b=28.0,
+        n_iters=2,
+    )
     comp = f_img * core_lock[:, :, None] + pur * (1.0 - core_lock[:, :, None])
 
     if progress_cb is not None:

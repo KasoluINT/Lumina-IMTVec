@@ -1185,6 +1185,92 @@ def test_true_svg_gradient_advertising_and_matting_border() -> None:
     )
 
 
+def test_alpha_overlay_2x_solid_truesvg_and_zero_false_trigger() -> None:
+    """Verify native 2x physical alpha-layer decomposition works on reverse-polarity translucent overlays
+    (both Solid Lumina zero-<defs> and TrueSVG 0%-fade clipped layers) and returns 0 false triggers on
+    plain smooth gradients."""
+    from core.alpha_overlay_2x import detect_and_decompose_alpha_overlays_2x
+    from core.line_boundary_v5 import infer_v5_field_onnx
+    from core.vectorizer import DEFAULT_V5_ONNX
+
+    H, W = 360, 360
+    img = np.full((H, W, 3), 245, dtype=np.uint8)
+    cv2.rectangle(img, (18, 18), (W - 18, H - 18), (22, 18, 35), -1)
+    cv2.rectangle(img, (28, 28), (W - 28, H - 28), (60, 220, 240), 5)
+
+    y0, y1, x0, x1 = 34, H - 34, 34, W - 34
+    yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+    ty = (yy - y0) / float(y1 - y0)
+    tx = (xx - x0) / float(x1 - x0)
+    G = np.zeros((y1 - y0, x1 - x0, 3), dtype=np.float32)
+    t_diag = 0.78 * ty + 0.22 * tx
+    G[:, :, 0] = 18.0 + 98.0 * t_diag
+    G[:, :, 1] = 88.0 - 52.0 * t_diag
+    G[:, :, 2] = 175.0 - 65.0 * t_diag
+
+    mask = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
+    cx, cy = 85, 95
+    for ang_deg in range(-25, 125, 16):
+        ang = np.deg2rad(ang_deg)
+        pts = []
+        for s, w_s in [(0.0, 2.0), (0.35, 12.0), (0.75, 8.0), (1.0, 1.0)]:
+            L = 205.0
+            px = cx + np.cos(ang) * L * s
+            py = cy + np.sin(ang) * L * s
+            nx, ny = -np.sin(ang) * w_s, np.cos(ang) * w_s
+            pts.append((px + nx, py + ny))
+        for s, w_s in [(0.75, -8.0), (0.35, -12.0)]:
+            L = 205.0
+            px = cx + np.cos(ang) * L * s
+            py = cy + np.sin(ang) * L * s
+            nx, ny = -np.sin(ang) * w_s, np.cos(ang) * w_s
+            pts.append((px + nx, py + ny))
+        cv2.fillPoly(mask, [np.array(pts, dtype=np.int32)], 1.0, lineType=cv2.LINE_AA)
+    mask = cv2.GaussianBlur(mask, (3, 3), 0.7)
+
+    dist_fade = np.clip(1.0 - np.hypot((xx - x0) / 255.0, (yy - y0) / 255.0) * 0.90, 0.0, 1.0)
+    alpha = mask * (0.22 * dist_fade)
+    fg_col = np.array([245.0, 250.0, 255.0], dtype=np.float32)[None, None, :]
+    img[y0:y1, x0:x1] = np.clip(G * (1.0 - alpha[:, :, None]) + fg_col * alpha[:, :, None], 0, 255).astype(np.uint8)
+
+    # 1. Reverse-polarity bright overlay must be detected cleanly with negative dc_row (`G - I < 0`!)
+    v5 = infer_v5_field_onnx(img, DEFAULT_V5_ONNX, refine_stage2=True)
+    cavs = detect_and_decompose_alpha_overlays_2x(img, v5.boundary)
+    assert len(cavs) == 1, f"Expected 1 verified bright-on-dark overlay cavity, got {len(cavs)}"
+    assert float(np.mean(cavs[0].dc_row)) < -4.0, f"Reverse polarity inverted! dc_row mean={np.mean(cavs[0].dc_row):.2f}"
+
+    # 2. Pure smooth gradient (no motif) must return 0 false triggers
+    img_pure = img.copy()
+    img_pure[y0:y1, x0:x1] = np.clip(G, 0, 255).astype(np.uint8)
+    v5_pure = infer_v5_field_onnx(img_pure, DEFAULT_V5_ONNX, refine_stage2=True)
+    assert len(detect_and_decompose_alpha_overlays_2x(img_pure, v5_pure.boundary)) == 0
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "bright_overlay.png"
+        Image.fromarray(img).save(p)
+        res_sol = vectorize_image_subpixel(
+            p, color_tier="high", preprocess_mode="off", gradient_mode="solid", gap_filler_width=0.0,
+        )
+        assert res_sol.output_profile == "lumina" and "<defs" not in res_sol.svg_text
+        ren_sol = render_svg_rgba(res_sol.svg_text, W, H)[:, :, :3].astype(np.float32)
+        psnr_sol = 10.0 * float(np.log10((255.0 ** 2) / max(float(np.mean((img.astype(np.float32) - ren_sol) ** 2)), 1e-6)))
+        assert psnr_sol >= 28.5, f"Alpha-overlay Solid PSNR too low: {psnr_sol:.2f} dB"
+
+        res_svg = vectorize_image_subpixel(
+            p, color_tier="high", preprocess_mode="off", gradient_mode="svg_gradient", gap_filler_width=0.0,
+        )
+        assert 'id="ov-sky-' in res_svg.svg_text and 'id="ov-motif-' in res_svg.svg_text and 'stop-opacity="0.000"' in res_svg.svg_text
+        ren_svg = render_svg_rgba(res_svg.svg_text, W, H)[:, :, :3].astype(np.float32)
+        # Measure both full image PSNR and pure interior cavity PSNR (strictly verifying sky + 0%-fade overlay fidelity!)
+        psnr_svg = 10.0 * float(np.log10((255.0 ** 2) / max(float(np.mean((img.astype(np.float32) - ren_svg) ** 2)), 1e-6)))
+        cav_psnr = 10.0 * float(np.log10((255.0 ** 2) / max(float(np.mean((img[y0 + 4 : y1 - 4, x0 + 4 : x1 - 4].astype(np.float32) - ren_svg[y0 + 4 : y1 - 4, x0 + 4 : x1 - 4]) ** 2)), 1e-6)))
+        assert psnr_svg >= 28.5 and cav_psnr >= 35.0, f"Alpha-overlay TrueSVG PSNR too low: full={psnr_svg:.2f}dB cav={cav_psnr:.2f}dB"
+    print(
+        f"[TESTS PASS] Native 2x alpha-overlay (bright-on-dark Solid={psnr_sol:.2f}dB Lumina, "
+        f"TrueSVG full={psnr_svg:.2f}dB cav={cav_psnr:.2f}dB 0%-fade, pure-grad=0 false triggers)"
+    )
+
+
 if __name__ == "__main__":
     test_supported_rim_chain()
     test_rim_transition_follows_connected_evidence()
@@ -1205,4 +1291,5 @@ if __name__ == "__main__":
     test_zero_weight_matting_and_colored_outer_border()
     test_v5_first_zero_line_break_and_cpp_parity()
     test_true_svg_gradient_advertising_and_matting_border()
+    test_alpha_overlay_2x_solid_truesvg_and_zero_false_trigger()
     print("ALL SUBPIXEL-VEC CONTRACT TESTS PASSED!")

@@ -1,6 +1,6 @@
 # Changelog
 
-## [3.3.1] - 2026-12-16 — Pure Flat-Color Tightening, True SVG Gradient Rewrite & Dual-Mode WebUI Polish
+## [3.3.1] - 2026-12-19 — Pure Flat-Color Tightening, True SVG Gradient Rewrite, 2× Alpha-Overlay Separation & Dual-Mode WebUI Polish
 - **Pure Flat-Color Tightening & Soft-Contour Straight-Line Refinement (`core/inverse_color.py`, `core/deblur_quant.py`, `core/planar_graph.py`, `core/primitive_fit.py`, `core/subpixel_accel_cpp.cpp`, `core/_subpixel_accel_cpp.dll`)**:
   - Tightens flat-color quantization and disables inverse-PSF overshoot on soft skin/blush regions via `calibrate_soft_gradient_domes_2x`, eliminating abrupt dark blush patches while shrinking unique color counts across all 15 benchmark artworks (e.g. `STAR 185→145c`, `A6 283→218c`, `A4 112→63c`, `Raiden 180→156c`, `Reg1 92→85c`).
   - Adds low-contrast boundary blister cleanup (`auto_blister_max_2x=80, dE≤6.5`) in `absorb_small_regions_2x` and shared C++17 / pure-Python long soft-chain fairing (`_fair_long_soft_chains_1x`).
@@ -9,12 +9,18 @@
   - Rebuilds `core/svg_gradient.py` to support native `<linearGradient>` and circular / focal / elliptical `<radialGradient>` fills with seamless `<rect class="grad-overlay">` smooth-domain overlays while preserving sharp V5 line skeletons.
   - Full compatibility with RGBA transparency, 0-MB `auto_matting`, and custom constant-distance colored outer borders (`outer_border_width` / `outer_border_color`, strictly pure solid color with zero gradient contamination).
   - Eliminates jagged inner-seam/silhouette rough edges ("毛边") in 0-MB auto-matting and die-cut outer borders (`core/auto_matting.py`, `core/vectorizer.py`): stops 1x nearest-neighbor pre-despill and binary boundary stair-stepping on solid/gradient backgrounds, tightens outer AA absorption (`v5_bnd < 0.35`), and preserves original AA transitions along border inner seams with unified local `±2 subpx` subpixel iso-contour alignment.
-  - Supports `?pure_fill=1` (strips preview `qq3d-gap-filler` while keeping all `<defs>` gradients intact for Illustrator / CorelDRAW / Figma) and strips `<rect class="grad-overlay">` cleanly in wireframe mode (`?mode=wireframe`).
+  - Supports `?pure_fill=1` (strips preview `qq3d-gap-filler` while keeping all `<defs>` gradients intact for Illustrator / CorelDRAW / Figma) and strips `<rect class="grad-overlay">`, duplicate `ov-glow` paths, and dangling `clip-path="url(#...)"` attributes cleanly in wireframe mode (`?mode=wireframe`).
+- **0-MB Native 2× Alpha-Overlay Super-Gradient Separation, Parallel Outer-Stroke Completion & CAD Contour Regularization (`core/alpha_overlay_2x.py`, `core/deblur_quant.py`, `core/vectorizer.py`)**:
+  - Automatically detects and physically separates smooth multi-color gradient backdrops overlaid with semi-transparent foliage/graphic motifs before Stage 3 (`detect_and_decompose_alpha_overlays_2x`, zero weights, hue-rotation invariant `+0°/+120°/+240° = 3/3/3`, `0/14` false triggers on regular artworks).
+  - Decouples World-1 sharp foreground outlines/text (`exclude_mask_2x` hard isolation) from World-2 unobstructed gradient + 2× alpha fields, outputting clean flat layers (`apply_alpha_overlays_solid_2x`) or native feathered `<linearGradient>` + `<clipPath>` TrueSVG overlays (`build_alpha_overlay_truesvg_defs_and_els`) while staying 100% compatible with RGBA transparency, 0-MB auto-matting, colored outer borders, and `?pure_fill=1`.
+  - Adds Route-3 0-MB Euclidean parallel-offset outer-stroke completion (`_complete_parallel_outer_strokes_2x`) to analytically bridge same-hue outer strokes merging into matching gradient skies, plus CAD-grade cavity contour regularization (`_regularize_cavity_contour_2x`: embedded straight-run extraction, `≤1.2°` axis snapping, subpixel `v5_2x` peak ridge locking, and acute-tip intersection recovery).
+  - Adds universal one-sided gradient edge-blister cleanup (`absorb_gradient_edge_blisters_2x` in `core/deblur_quant.py`), removing single-wall AA/secondary-color blisters along stepped gradient walls while strictly preserving full cross-band steps, V5 thin lines, pupils, and highlights.
+  - Restores `v3.3.0` Stage 2a preprocessing in `core/preprocess.py` (15-artwork flat regression average `+0.02 dB` with `15/15` smaller SVGs than `v3.3.0`).
 - **Dual-Mode Apple HIG WebUI Polish (`index.html`, `webui.py`, `core/updater.py`)**:
   - Exposes dual output modes (**「纯平涂分层」** vs **「真 SVG 渐变」**) with synchronized tier precision labels (`≤3/5/8/14 阶` vs `≤5/7/9/13 停点`), `基础色块上限 (8–256)` + `渐变合并 RMSE 阈值` clarity, unified empty-state & split-badge copy, and dual-mode `?pure_fill=1` download labels (`Lumina 零描边` vs `无描边 设计稿`).
   - Preserves both mode tag and minimum-region threshold side-by-side in history cards (`高 · SVG渐变 · ≥4px² · 28.34dB`), and adds a 1-click **「一键开启」** inline callout inside Outer Border settings whenever Auto-Matting is disabled.
 - **Regression Suite (`tests/test_subpixel_v3.py`)**:
-  - Expands to **19/19** contract tests passing across both portable C++17 and pure-Python (`LUMINA_DISABLE_CPP=1` / `LIMTVEC_DISABLE_CPP=1`) tracks.
+  - Expands to **20/20** contract tests (adding `test_alpha_overlay_2x_dual_mode` covering dark-on-light, light-on-dark, pure-gradient zero false triggers, and dual-track parity) passing across both portable C++17 and pure-Python (`LUMINA_DISABLE_CPP=1` / `LIMTVEC_DISABLE_CPP=1`) tracks.
 
 ---
 
